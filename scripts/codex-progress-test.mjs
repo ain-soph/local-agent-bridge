@@ -16,6 +16,11 @@ await writeFile(fallbackConfig, `${JSON.stringify({
   providers: { codex: { fallbackModels: ["5.6 terra"] } },
 })}\n`);
 
+// The fake app-server logs every JSON-RPC request it receives as { argv, method, params }.
+const requests = async () => (await readFile(argsFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+const opened = (entries) => entries.filter((entry) => entry.method === "thread/start" || entry.method === "thread/resume");
+const turnStarts = (entries) => entries.filter((entry) => entry.method === "turn/start");
+
 const client = new Client({ name: "codex-progress-test", version: "1" });
 let nestedClient;
 let fallbackClient;
@@ -78,15 +83,22 @@ try {
     },
   });
   assert.equal(reply.structuredContent.content, "FAKE_CODEX_COMPLETE");
-  const invocations = (await readFile(argsFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-  assert.ok(invocations[0].includes("--sandbox"));
-  assert.ok(invocations[0].includes("read-only"));
-  assert.ok(invocations[1].includes("resume"));
-  assert.ok(invocations[1].includes('sandbox_mode="read-only"'));
-  assert.ok(invocations[1].includes('approval_policy="never"'));
-  assert.ok(invocations[1].includes("example.flag=true"));
-  assert.equal(invocations[0].includes("--color"), false);
-  assert.equal(invocations[1].includes("--color"), false);
+  const invocations = await requests();
+  assert.deepEqual(invocations[0].argv, ["app-server", "--stdio"]);
+  assert.deepEqual(invocations.slice(0, 4).map((entry) => entry.method), ["initialize", "initialized", "thread/start", "turn/start"]);
+  const [firstOpen, replyOpen] = opened(invocations);
+  assert.equal(firstOpen.method, "thread/start");
+  assert.equal(firstOpen.params.sandbox, "read-only");
+  assert.equal(firstOpen.params.approvalPolicy, "never");
+  assert.equal(firstOpen.params.cwd, resolve(import.meta.dirname, ".."));
+  assert.equal(replyOpen.method, "thread/resume");
+  assert.equal(replyOpen.params.threadId, "11111111-1111-4111-8111-111111111111");
+  assert.equal(replyOpen.params.sandbox, "read-only");
+  assert.equal(replyOpen.params.approvalPolicy, "never");
+  assert.deepEqual(replyOpen.params.config, { "example.flag": true });
+  assert.deepEqual(turnStarts(invocations)[1].params.input, [{ type: "text", text: "continue", text_elements: [] }]);
+  // Each call runs its own app-server process.
+  assert.notEqual(firstOpen.pid, replyOpen.pid);
 
   const ambiguousPublication = await client.callTool({
     name: "codex",
@@ -134,11 +146,11 @@ try {
   assert.equal(fallback.structuredContent.fallbackUsed, true);
   assert.deepEqual(fallback.structuredContent.attemptedModels, ["5.6 sol", "5.6 terra"]);
   assert.ok(fallbackMessages.some((message) => /5\.6 sol is overloaded; retrying with 5\.6 terra/.test(message)));
-  const fallbackInvocations = (await readFile(argsFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line)).slice(-2);
-  assert.ok(fallbackInvocations[0].includes("5.6 sol"));
-  assert.equal(fallbackInvocations[1].includes("resume"), false);
-  assert.ok(fallbackInvocations[1].includes("5.6 terra"));
-  assert.match(fallbackInvocations[1].at(-1), /complete work despite overload/);
+  const fallbackOpens = opened(await requests()).slice(-2);
+  assert.equal(fallbackOpens[0].params.model, "5.6 sol");
+  assert.equal(fallbackOpens[1].method, "thread/start");
+  assert.equal(fallbackOpens[1].params.model, "5.6 terra");
+  assert.match(turnStarts(await requests()).at(-1).params.input[0].text, /complete work despite overload/);
 
   const continuation = await fallbackClient.callTool({
     name: "codex-reply",
@@ -151,15 +163,13 @@ try {
     },
   });
   assert.notEqual(continuation.isError, true);
-  const continuationInvocations = (await readFile(argsFile, "utf8")).trim().split("\n")
-    .map((line) => JSON.parse(line)).slice(-2);
-  for (const invocation of continuationInvocations) {
-    assert.ok(invocation.includes("resume"));
-    assert.ok(invocation.includes("33333333-3333-4333-8333-333333333333"));
+  for (const invocation of opened(await requests()).slice(-2)) {
+    assert.equal(invocation.method, "thread/resume");
+    assert.equal(invocation.params.threadId, "33333333-3333-4333-8333-333333333333");
   }
-  assert.match(continuationInvocations[1].at(-1), /continue this established conversation/);
+  assert.match(turnStarts(await requests()).at(-1).params.input[0].text, /continue this established conversation/);
 
-  const nonOverloadCount = (await readFile(argsFile, "utf8")).trim().split("\n").length;
+  const nonOverloadCount = turnStarts(await requests()).length;
   const nonOverload = await fallbackClient.callTool({
     name: "codex",
     arguments: {
@@ -171,7 +181,7 @@ try {
   });
   assert.equal(nonOverload.isError, true);
   assert.match(nonOverload.content[0].text, /authentication failed/i);
-  assert.equal((await readFile(argsFile, "utf8")).trim().split("\n").length, nonOverloadCount + 1);
+  assert.equal(turnStarts(await requests()).length, nonOverloadCount + 1);
 
   configuredFallbackClient = new Client({ name: "codex-configured-overload-fallback-test", version: "1" });
   await configuredFallbackClient.connect(new StdioClientTransport({

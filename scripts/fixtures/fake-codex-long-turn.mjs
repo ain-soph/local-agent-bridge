@@ -1,57 +1,49 @@
 #!/usr/bin/env node
-// Fake `codex exec --json` for long-turn timeout tests. It starts one simulated
-// long command (for example a queue wait) and stays silent, or reports progress
-// every FAKE_CODEX_PROGRESS_EVERY_MS, for FAKE_CODEX_TURN_MS before it completes.
-// It records its pid and every SIGTERM it receives so tests can see how the
-// bridge stopped it. It never runs a real command and never touches a GPU.
+// Fake `codex app-server --stdio` for long-turn timeout tests. The turn lasts FAKE_CODEX_TURN_MS
+// and, by default, runs one simulated long command (for example a queue wait) that prints
+// nothing. Options:
+//   FAKE_CODEX_PROGRESS_EVERY_MS  agent messages while the command runs
+//   FAKE_CODEX_STREAM_EVERY_MS    no command: the model streams message deltas instead
+//   FAKE_CODEX_STUCK=1            no command and no event at all after turn/started
+//   FAKE_CODEX_IGNORE_INTERRUPT / FAKE_CODEX_IGNORE_EOF / FAKE_CODEX_IGNORE_SIGTERM = 1
+// It records its pid and every interrupt, stdin EOF and SIGTERM it receives
+// (FAKE_CODEX_RECORD_FILE) so tests can see how the bridge stopped it.
 
-import { appendFileSync } from "node:fs";
-
-const args = process.argv.slice(2);
-if (args[0] === "--version") {
-  process.stdout.write("fake-codex 1.0.0\n");
-  process.exit(0);
-}
-if (args.includes("--help")) {
-  process.stdout.write("--json --model --sandbox --cd --skip-git-repo-check --config\n");
-  process.exit(0);
-}
+import { runFakeCodex } from "./fake-codex-app-server-core.mjs";
 
 const turnMs = Number(process.env.FAKE_CODEX_TURN_MS || 1_000);
 const progressEveryMs = Number(process.env.FAKE_CODEX_PROGRESS_EVERY_MS || 0);
-const recordFile = process.env.FAKE_CODEX_RECORD_FILE || null;
-const record = (entry) => {
-  if (recordFile) appendFileSync(recordFile, `${JSON.stringify({ at: Date.now(), pid: process.pid, ...entry })}\n`);
-};
-const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
+const streamEveryMs = Number(process.env.FAKE_CODEX_STREAM_EVERY_MS || 0);
+const stuck = process.env.FAKE_CODEX_STUCK === "1";
 
-record({ event: "started" });
-process.on("SIGTERM", () => {
-  record({ event: "SIGTERM" });
-  if (process.env.FAKE_CODEX_IGNORE_SIGTERM === "1") return;
-  // A cooperative Codex finishes its own shutdown, then exits with 143.
-  process.exit(143);
+runFakeCodex({
+  threadIdFor: () => "44444444-4444-4444-8444-444444444444",
+  runTurn(turn) {
+    if (stuck) return;
+    const withCommand = streamEveryMs <= 0;
+    if (withCommand) {
+      turn.item("started", { id: "command-1", type: "commandExecution", command: "simulated-queue-wait", status: "inProgress", aggregatedOutput: null, exitCode: null });
+    }
+    let ticks = 0;
+    if (progressEveryMs > 0) {
+      turn.every(progressEveryMs, () => {
+        ticks += 1;
+        turn.item("completed", { id: `message-${ticks}`, type: "agentMessage", text: `Still waiting in the simulated queue (${ticks}).`, phase: "commentary" });
+      });
+    }
+    if (streamEveryMs > 0) {
+      turn.every(streamEveryMs, () => {
+        ticks += 1;
+        turn.emit("item/agentMessage/delta", { itemId: "message-stream", delta: `token ${ticks} ` });
+      });
+    }
+    turn.after(turnMs, () => {
+      if (withCommand) {
+        turn.item("completed", { id: "command-1", type: "commandExecution", command: "simulated-queue-wait", status: "completed", aggregatedOutput: "", exitCode: 0 });
+      }
+      turn.item("completed", { id: "message-final", type: "agentMessage", text: "FAKE_LONG_TURN_COMPLETE", phase: "final_answer" });
+      turn.record({ event: "completed" });
+      turn.complete("completed");
+    });
+  },
 });
-// Hard cap so an orphaned fixture never outlives the test by much.
-setTimeout(() => process.exit(3), Math.max(turnMs, 1_000) + 30_000).unref();
-
-emit({ type: "thread.started", thread_id: "44444444-4444-4444-8444-444444444444" });
-emit({ type: "turn.started" });
-emit({ type: "item.started", item: { id: "command-1", type: "command_execution", command: "simulated-queue-wait", status: "in_progress" } });
-
-let ticks = 0;
-const ticker = progressEveryMs > 0
-  ? setInterval(() => {
-    ticks += 1;
-    emit({ type: "item.completed", item: { id: `message-${ticks}`, type: "agent_message", text: `Still waiting in the simulated queue (${ticks}).` } });
-  }, progressEveryMs)
-  : null;
-
-setTimeout(() => {
-  if (ticker) clearInterval(ticker);
-  emit({ type: "item.completed", item: { id: "command-1", type: "command_execution", command: "simulated-queue-wait", status: "completed", exit_code: 0 } });
-  emit({ type: "item.completed", item: { id: "message-final", type: "agent_message", text: "FAKE_LONG_TURN_COMPLETE" } });
-  emit({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
-  record({ event: "completed" });
-  process.exit(0);
-}, turnMs);

@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { parseAntigravityModelLabels, parseAntigravityModels, parseProviderHelp } from "../src/provider-cli-capabilities.mjs";
 
+// newHelp is `codex app-server --help`: turns need the stdio JSON-RPC transport.
 const modernCodex = parseProviderHelp("codex", {
-  version: "1", newHelp: "--json --model --sandbox --cd --skip-git-repo-check --config",
-  resumeHelp: "--json --model --skip-git-repo-check --config",
+  version: "0.172.0",
+  newHelp: "Usage: codex app-server [OPTIONS]\n  -c, --config <key=value>\n      --listen <URL>  `stdio://` (default)\n      --stdio  Use stdio as the transport",
 });
-assert.equal(modernCodex.newSession.sandbox, true);
-assert.equal(modernCodex.resume.model, true);
-const oldCodex = parseProviderHelp("codex", { newHelp: "--json --config", resumeHelp: "--json --config" });
-assert.equal(oldCodex.newSession.skipGitRepoCheck, false);
-assert.equal(oldCodex.resume.model, false);
+assert.equal(modernCodex.appServer.stdio, true);
+assert.equal(modernCodex.appServer.config, true);
+const oldCodex = parseProviderHelp("codex", { newHelp: "error: unrecognized subcommand 'app-server'" });
+assert.equal(oldCodex.appServer.stdio, false);
 
 const modernClaude = parseProviderHelp("claude", {
   mainHelp: "-p, --print --output-format --model --fallback-model --resume --strict-mcp-config --mcp-config --verbose --allowedTools --permission-mode --dangerously-skip-permissions --add-dir",

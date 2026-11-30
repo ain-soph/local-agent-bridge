@@ -297,6 +297,10 @@ export async function runConversation({
       if (!response?.message?.trim()) throw new Error(`${agent} returned an empty message.`);
     } catch (error) {
       const reason = error?.message || String(error);
+      if (error?.cancelled) {
+        // cancel_collaboration stopped the call cooperatively; never fail over or retry.
+        return { reason: "cancelled", turns, sessions, state: stateSnapshot() };
+      }
       if (error?.indeterminate) {
         const state = stateSnapshot();
         state.activeCall = {

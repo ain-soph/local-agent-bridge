@@ -73,7 +73,9 @@ function visitJsonl(directory, output) {
   }
 }
 
-export function findCodexTrace({ thread = "latest", sessionsRoot = resolve(homedir(), ".codex/sessions") } = {}) {
+// Traces live in $CODEX_HOME/sessions (default ~/.codex). This tool only observes; delegated
+// turns are stopped by the bridge's turn and idle limits in src/codex-bridge.mjs.
+export function findCodexTrace({ thread = "latest", sessionsRoot = resolve(process.env.CODEX_HOME || resolve(homedir(), ".codex"), "sessions") } = {}) {
   const files = [];
   visitJsonl(sessionsRoot, files);
   const candidates = thread === "latest"

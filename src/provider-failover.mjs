@@ -28,9 +28,9 @@ function matches(reason, pattern) {
 export function classifyProviderFailure(errorOrReason) {
   const reason = errorOrReason?.message || String(errorOrReason || "Unknown provider failure.");
   if (errorOrReason?.indeterminate) return PROVIDER_FAILURE_CLASSES.INDETERMINATE;
-  // A provider-enforced turn limit is a definite stop. Classify it before the
+  // A provider-enforced turn or idle limit is a definite stop. Classify it before the
   // status-code patterns so a limit such as "429 s" cannot read as quota or capacity.
-  if (matches(reason, /delegation timed out after the [\d.]+ s turn limit/i)) {
+  if (matches(reason, /delegation timed out after the [\d.]+ s turn limit|delegation made no progress for [\d.]+ s/i)) {
     return PROVIDER_FAILURE_CLASSES.TRANSPORT;
   }
 

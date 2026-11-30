@@ -21,7 +21,7 @@ import {
   updateCollaboration,
   waitForCollaborationChange,
 } from "./collaboration-store.mjs";
-import { reapProcessTree } from "./process-reaper.mjs";
+import { reapProcessTree, requestCooperativeStop } from "./process-reaper.mjs";
 import { DEFAULT_AGENTS, KNOWN_AGENTS, validateAgents, WRITER_AGENTS } from "./talk-protocol.mjs";
 import { createWorktree, isSafeWorkerPid, preflight, selectRoles } from "./operations.mjs";
 import { adoptExistingWriterCheckout, cleanupWriterCheckout, isLinkedGitCheckout, prepareWriterCheckout, recoverWriterCheckout } from "./writer-checkout.mjs";
@@ -116,6 +116,12 @@ const PORTFOLIO_ROOT = resolve(process.env.BRIDGE_PORTFOLIO_DIR || collaboration
 const EVIDENCE_ROOT = resolve(collaborationDirectory(WORKSPACE_ROOT), "evidence");
 const MERGE_RECEIPT_ROOT = resolve(collaborationDirectory(WORKSPACE_ROOT), "merge-receipts");
 const TERMINAL_STATUSES = new Set(["agreed", "needs_user", "turn_limit", "failed", "cancelled", "budget"]);
+// cancel_collaboration: how long a worker with an in-flight provider call gets to stop
+// cooperatively (abort the call, the adapter interrupts its turn, the tree exits) before
+// the process tree is reaped. Covers the Codex adapter's interrupt, EOF and SIGTERM steps.
+const COOPERATIVE_CANCEL_GRACE_MS = Number.isInteger(Number(process.env.BRIDGE_COOPERATIVE_CANCEL_GRACE_MS)) && Number(process.env.BRIDGE_COOPERATIVE_CANCEL_GRACE_MS) > 0
+  ? Number(process.env.BRIDGE_COOPERATIVE_CANCEL_GRACE_MS)
+  : 35_000;
 const STATUS_VALUES = ["queued", "running", "recovering", "cancelling", "indeterminate", ...TERMINAL_STATUSES];
 
 function repositorySnapshotCache(workspace) {
@@ -2957,7 +2963,7 @@ server.registerTool(
   "cancel_collaboration",
   {
     title: "Cancel agent collaboration",
-    description: "Cancel the collaboration and terminate its detached worker process group, including the active provider adapter.",
+    description: "Cancel the collaboration: the worker first aborts its in-flight provider call (Codex interrupts the running turn), then its detached worker process group, including the active provider adapter, is terminated.",
     inputSchema: { collaborationId, expectedUpdatedAt: z.string().optional() },
   },
   async ({ collaborationId: id, expectedUpdatedAt }) => {
@@ -2986,11 +2992,19 @@ server.registerTool(
       };
     });
     let reaped = null;
+    let cooperativeStop = null;
+    const activeCall = before.runtime?.activeCall;
+    if (workerIsLive && activeCall && activeCall.phase !== "waiting_capacity") {
+      // Ask the worker to abort its in-flight provider call first, so the adapter
+      // interrupts the running turn (Codex: turn/interrupt) and ends its own children,
+      // then wait (bounded) for the worker tree to exit.
+      cooperativeStop = await requestCooperativeStop(before.workerPid, { graceMs: COOPERATIVE_CANCEL_GRACE_MS });
+    }
     if (workerIsLive) {
       // Issue #55: reap the whole worker tree (process group + ps-discovered
       // descendants such as shell -> npm -> node), bounded grace, then SIGKILL.
       try {
-        reaped = await reapProcessTree(before.workerPid);
+        reaped = await reapProcessTree(before.workerPid, { extraPids: cooperativeStop?.remaining || [] });
       } catch (error) {
         if (error.code !== "ESRCH") throw error;
       }
@@ -3023,6 +3037,12 @@ server.registerTool(
       type: "cancelled",
       at: new Date().toISOString(),
       terminatedWorkerPid: before.workerPid || null,
+      cooperativeStop: cooperativeStop ? {
+        signalled: cooperativeStop.signalled,
+        drained: cooperativeStop.drained,
+        waitedMs: cooperativeStop.waitedMs,
+        processes: cooperativeStop.tree.length,
+      } : null,
       reaped: reaped ? {
         descendants: reaped.descendants.length,
         signalled: reaped.signalled.length,

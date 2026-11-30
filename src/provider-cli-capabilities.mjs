@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 
 const DEFAULT_CACHE = resolve(homedir(), ".cache/local-agent-bridge/provider-capabilities.json");
-const CAPABILITY_SCHEMA_VERSION = 8;
+const CAPABILITY_SCHEMA_VERSION = 9;
 
 function flags(help) {
   return new Set([...String(help || "").matchAll(/(?:^|\s)(--[a-z0-9][a-z0-9-]*)/gi)].map((match) => match[1]));
@@ -20,14 +20,13 @@ export function parseProviderHelp(provider, { version = "unknown", mainHelp = ""
   const main = flags(mainHelp);
   const fresh = flags(newHelp);
   const resume = flags(resumeHelp);
+  // Codex turns run through `codex app-server --stdio` (JSON-RPC); newHelp is `codex app-server --help`.
+  // Thread, model, sandbox and config settings travel in the protocol, not as flags.
   if (provider === "codex") return {
     provider, version,
-    newSession: {
-      json: fresh.has("--json"), model: fresh.has("--model"), sandbox: fresh.has("--sandbox"),
-      cd: fresh.has("--cd"), skipGitRepoCheck: fresh.has("--skip-git-repo-check"), config: fresh.has("--config"),
-    },
-    resume: {
-      json: resume.has("--json"), model: resume.has("--model"), skipGitRepoCheck: resume.has("--skip-git-repo-check"), config: resume.has("--config"),
+    appServer: {
+      stdio: fresh.has("--stdio") || /stdio:\/\//.test(newHelp),
+      config: fresh.has("--config"),
     },
   };
   if (provider === "claude") return {
@@ -85,8 +84,7 @@ export function probeProviderCapabilities({ provider, binary }) {
   let resumeHelp = "";
   if (provider === "codex") {
     mainHelp = run(binary, ["--help"]).output;
-    newHelp = run(binary, ["exec", "--help"]).output;
-    resumeHelp = run(binary, ["exec", "resume", "--help"]).output;
+    newHelp = run(binary, ["app-server", "--help"]).output;
   } else {
     mainHelp = run(binary, ["--help"]).output;
   }

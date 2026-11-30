@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -8,6 +7,7 @@ import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { CodexAppServer } from "./codex-app-server.mjs";
 import { loadConfiguredFallbackModels, normalizeFallbackModels } from "./model-fallbacks.mjs";
 import { resolveModelRoute } from "./model-policy.mjs";
 import { loadConfiguredCodexModel } from "./provider-model-settings.mjs";
@@ -15,14 +15,28 @@ import { negotiateProviderCapabilities } from "./provider-cli-capabilities.mjs";
 
 const WORKSPACE_ROOT = realpathSync(process.env.BRIDGE_WORKSPACE_ROOT || process.env.BRIDGE_ROOT || process.cwd());
 const MAX_OUTPUT_CHARS = 200_000;
-// How long a stopped Codex gets to finish after SIGTERM before SIGKILL.
+// How long each stop step waits: for the interrupted turn to end, then for the app-server to
+// exit after stdin EOF, then after SIGTERM before SIGKILL.
 const TERMINATE_GRACE_MS = positiveInteger(process.env.CODEX_BRIDGE_TERMINATE_GRACE_MS, 10_000);
-// Liveness only: Codex prints nothing while one long command runs (for example a
+// Idle limit: a turn that produces no app-server event for this long while no tool is running
+// is interrupted. Any thread event (message or reasoning deltas, command output, item and
+// turn lifecycle, token usage) renews it, and a running tool (command, MCP call, web search,
+// file change) suspends it: a silent command such as a GPU queue wait is bounded only by the
+// wall-clock turn limit. MCP callers may pass idleTimeoutSeconds per call.
+const IDLE_TIMEOUT_SECONDS = positiveInteger(process.env.CODEX_BRIDGE_IDLE_TIMEOUT_SECONDS, 900);
+// Liveness only: Codex can stay silent while one long command runs (for example a
 // GPU queue wait). Callers must not rely on these to keep a call alive.
 const HEARTBEAT_MS = 60_000;
-// Codex processes owned by in-flight calls, so a cancelled call or a closed client
-// stops them instead of leaving them running unobserved.
+// Codex app-server sessions owned by in-flight calls, so a cancelled call or a closed
+// client interrupts their turn and ends the app-server instead of leaving it running.
 const activeCodexRuns = new Set();
+// Item types that run a tool. While one is in progress the idle limit is suspended.
+const TOOL_ITEM_TYPES = new Set([
+  "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
+  "collabAgentToolCall", "imageGeneration", "sleep",
+]);
+// Item types whose duration counts as tool time in the timing evidence.
+const TIMED_TOOL_TYPES = new Set(["commandExecution", "mcpToolCall", "webSearch"]);
 
 function positiveInteger(value, fallback) {
   const parsed = Number(value);
@@ -73,262 +87,323 @@ function clipped(value, maximum = MAX_OUTPUT_CHARS) {
   return `${value.slice(0, maximum)}\n\n[bridge output truncated]`;
 }
 
-function tomlValue(value) {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  return JSON.stringify(value);
-}
-
 function isModelOverload(message) {
   return /\bno requested model is currently available\b|(?:^|[^a-z0-9])overloaded(?:[^a-z0-9]|$)|\bmodel[_ -]?overload(?:ed)?\b|\bover[_ -]?capacity\b|\bmodel\b[^\n]{0,80}\bat capacity\b|\bno capacity\b[^\n]{0,80}\bmodel\b|\bmodel\b[^\n]{0,80}\bhigh demand\b|\bhigh demand\b[^\n]{0,80}\bmodel\b|\bexperiencing high demand\b/i.test(message);
 }
 
-function eventErrorText(event) {
-  return [
-    event.message,
-    event.code,
-    event.error?.message,
-    event.error?.code,
-    event.error?.type,
-    typeof event.error === "string" ? event.error : null,
-  ].filter((value) => typeof value === "string" && value.trim()).join(" — ") || "Codex reported an error.";
+function turnErrorText(error) {
+  if (!error) return null;
+  if (typeof error === "string") return error.trim() || null;
+  const info = typeof error.codexErrorInfo === "string" ? error.codexErrorInfo : null;
+  return [error.message, error.additionalDetails, info]
+    .filter((value) => typeof value === "string" && value.trim())
+    .join(" — ") || null;
 }
 
-function eventSummary(event) {
-  if (event.type === "thread.started") return "Codex session started.";
-  if (event.type === "turn.started") return "Codex is analyzing the task.";
-  if (event.type === "turn.completed") return "Codex finished the turn.";
-  if (event.type === "turn.failed" || event.type === "error") return "Codex reported an error.";
-  if (event.type !== "item.started" && event.type !== "item.completed") return null;
-  const item = event.item || {};
-  if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
-    return clipped(item.text.trim(), 500);
+function itemSummary(method, item) {
+  if (item.type === "agentMessage") {
+    return method === "item/completed" && typeof item.text === "string" && item.text.trim()
+      ? clipped(item.text.trim(), 500)
+      : null;
   }
-  if (item.type === "command_execution") {
-    return event.type === "item.started"
+  if (item.type === "commandExecution") {
+    return method === "item/started"
       ? `Codex is running workspace command: ${clipped(String(item.command || "unknown"), 300)}`
-      : `Codex finished workspace command: ${clipped(String(item.command || "unknown"), 300)}${item.exit_code === null || item.exit_code === undefined ? "." : ` (exit ${item.exit_code}).`}`;
+      : `Codex finished workspace command: ${clipped(String(item.command || "unknown"), 300)}${item.exitCode === null || item.exitCode === undefined ? "." : ` (exit ${item.exitCode}).`}`;
   }
-  if (item.type === "file_change") return "Codex is applying workspace changes.";
-  if (item.type === "mcp_tool_call") return "Codex is using an MCP tool.";
-  if (item.type === "web_search") return "Codex is searching the web.";
+  if (item.type === "fileChange") return "Codex is applying workspace changes.";
+  if (item.type === "mcpToolCall") return "Codex is using an MCP tool.";
+  if (item.type === "webSearch") return "Codex is searching the web.";
   return null;
 }
 
 function turnLimitError(turnLimit, exit) {
   const stopped = exit
-    ? ` The bridge stopped Codex with ${exit}.`
+    ? ` The bridge stopped Codex: ${exit}.`
     : " The limit was reached before the next Codex attempt could start.";
   const error = new Error(`Codex delegation timed out after the ${turnLimit.budgetSeconds} s turn limit (turnTimeoutSeconds ${turnLimit.timeoutSeconds} s x ${turnLimit.attempts} model attempt${turnLimit.attempts === 1 ? "" : "s"}).${stopped} Commands Codex started end with it unless they were detached; partial work stays in the workspace. Use a larger turnTimeoutSeconds (up to 14400) for a longer turn.`);
   error.turnTimeout = true;
   return error;
 }
 
-function runCodexAttempt({ prompt, cwd, sandbox, approvalPolicy, config = {}, model, threadId, verificationCommands = [], onProgress, turnLimit = null, signal = null }) {
+function idleLimitError(idleSeconds, exit) {
+  const error = new Error(`Codex delegation made no progress for ${idleSeconds} s: no app-server event arrived while no tool was running (idle limit ${idleSeconds} s). The bridge stopped Codex: ${exit}. Partial work stays in the workspace; continue the same thread to resume it.`);
+  error.idleTimeout = true;
+  return error;
+}
+
+function delay(ms) {
+  return new Promise((resolveDelay) => {
+    const timer = setTimeout(resolveDelay, ms);
+    timer.unref?.();
+  });
+}
+
+async function runCodexAttempt({
+  prompt,
+  cwd,
+  sandbox,
+  approvalPolicy,
+  config = {},
+  model,
+  threadId,
+  verificationCommands = [],
+  onProgress,
+  turnLimit = null,
+  idleTimeoutSeconds = IDLE_TIMEOUT_SECONDS,
+  signal = null,
+}) {
   if (process.env.CODEX_BRIDGE_ACTIVE === "1") {
     throw new Error("Nested Codex bridge invocation blocked to prevent an agent loop.");
   }
   const actualCwd = projectDirectory(cwd);
-  const capabilities = threadId ? CODEX_CAPABILITIES.resume : CODEX_CAPABILITIES.newSession;
-  if (!capabilities.json) throw new Error(`Installed Codex ${CODEX_CAPABILITIES.version} does not support required JSON event output on ${threadId ? "exec resume" : "exec"}.`);
-  if (!capabilities.config) throw new Error(`Installed Codex ${CODEX_CAPABILITIES.version} does not support required --config overrides on ${threadId ? "exec resume" : "exec"}.`);
-  if (model && !capabilities.model) throw new Error(`Installed Codex ${CODEX_CAPABILITIES.version} cannot select a model on ${threadId ? "exec resume" : "exec"}.`);
-  const args = ["exec"];
-  if (threadId) args.push("resume");
-  args.push("--json");
-  if (capabilities.skipGitRepoCheck) args.push("--skip-git-repo-check");
-  if (!threadId) {
-    if (capabilities.sandbox) args.push("--sandbox", sandbox);
-    else args.push("--config", `sandbox_mode=${tomlValue(sandbox)}`);
-    if (capabilities.cd) args.push("--cd", actualCwd);
-  } else {
-    args.push("--config", `sandbox_mode=${tomlValue(sandbox)}`);
+  if (!CODEX_CAPABILITIES.appServer?.stdio) {
+    throw new Error(`Installed Codex ${CODEX_CAPABILITIES.version} does not support the app-server stdio transport (codex app-server --stdio).`);
   }
-  args.push("--config", `approval_policy=${tomlValue(approvalPolicy)}`);
-  for (const [key, value] of Object.entries(config || {})) {
-    args.push("--config", `${key}=${tomlValue(value)}`);
-  }
-  if (model) args.push("--model", model);
-  if (threadId) args.push(threadId);
-  args.push(prompt);
+  if (turnLimit && Date.now() >= turnLimit.deadlineAt) throw turnLimitError(turnLimit, null);
+  if (signal?.aborted) throw new Error("Codex call was cancelled by the MCP client before Codex started.");
 
-  return new Promise((resolvePromise, rejectPromise) => {
-    const wallStartedAt = Date.now();
-    if (turnLimit && Date.now() >= turnLimit.deadlineAt) {
-      rejectPromise(turnLimitError(turnLimit, null));
-      return;
-    }
-    if (signal?.aborted) {
-      rejectPromise(new Error("Codex call was cancelled by the MCP client before Codex started."));
-      return;
-    }
-    const child = spawn(CODEX_BIN, args, {
-      cwd: actualCwd,
-      env: { ...process.env, CODEX_BRIDGE_ACTIVE: "1" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    // Set when the bridge itself stops Codex: at the turn limit, on cancellation,
-    // or when the MCP client disconnects. Only the Codex process is signalled;
-    // Codex ends the commands it started, while detached background jobs keep running.
-    let stopping = null;
-    let deadlineTimer = null;
-    let killTimer = null;
-    const stop = (reason) => {
-      if (stopping || child.exitCode !== null || child.signalCode !== null) return;
-      stopping = { reason, signals: ["SIGTERM"] };
-      const what = reason === "turn_limit"
-        ? `Codex reached the ${turnLimit.budgetSeconds} s turn limit`
-        : reason === "cancelled"
-          ? "The MCP client cancelled the Codex call"
-          : "The MCP client disconnected";
-      const message = `${what}; the bridge sent SIGTERM to Codex (pid ${child.pid}) and sends SIGKILL if it is still running after ${TERMINATE_GRACE_MS} ms.`;
-      logLine(message);
-      onProgress(message);
-      child.kill("SIGTERM");
-      killTimer = setTimeout(() => {
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        stopping.signals.push("SIGKILL");
-        const killed = `Codex (pid ${child.pid}) was still running ${TERMINATE_GRACE_MS} ms after SIGTERM; the bridge sent SIGKILL.`;
-        logLine(killed);
-        onProgress(killed);
-        child.kill("SIGKILL");
-      }, TERMINATE_GRACE_MS);
-      killTimer.unref?.();
-    };
-    const run = { stop };
-    activeCodexRuns.add(run);
-    if (turnLimit) {
-      deadlineTimer = setTimeout(() => stop("turn_limit"), Math.max(0, turnLimit.deadlineAt - Date.now()));
-      deadlineTimer.unref?.();
-    }
-    const onAbort = () => stop("cancelled");
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const finishStop = () => {
-      activeCodexRuns.delete(run);
-      clearTimeout(deadlineTimer);
-      clearTimeout(killTimer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    let buffer = "";
-    let stderr = "";
-    let sessionId = threadId || null;
-    let finalMessage = "";
-    let eventError = null;
-    let firstEventMs = null;
-    let toolMs = 0;
-    let toolCalls = 0;
-    const activeTools = new Map();
-    const verificationSet = new Set(verificationCommands.map((command) => String(command).trim()));
-    const verificationResults = [];
-    let reviewPublished = false;
+  const wallStartedAt = Date.now();
+  let sessionId = threadId || null;
+  let turnId = null;
+  let turnStart = null;
+  let finalMessage = "";
+  let eventError = null;
+  let firstEventMs = null;
+  let toolMs = 0;
+  let toolCalls = 0;
+  let lastActivityAt = wallStartedAt;
+  let finished = false;
+  const activeTools = new Map();
+  const runningTools = new Set();
+  const verificationSet = new Set(verificationCommands.map((command) => String(command).trim()));
+  const verificationResults = [];
+  let reviewPublished = false;
 
-    const consume = (line) => {
-      if (!line.trim()) return;
-      let event;
-      try {
-        event = JSON.parse(line);
-      } catch {
-        return;
-      }
-      const observedAt = Date.now();
-      if (firstEventMs === null) firstEventMs = observedAt - wallStartedAt;
-      const item = event.item || {};
-      const timedTool = ["command_execution", "mcp_tool_call", "web_search"].includes(item.type);
-      if (timedTool && event.type === "item.started") {
-        activeTools.set(item.id || `${item.type}:${toolCalls}`, {
-          observedAt,
-          startedAt: new Date(observedAt).toISOString(),
-          command: item.type === "command_execution" ? String(item.command || "").trim() : null,
-        });
-        toolCalls += 1;
-      } else if (timedTool && event.type === "item.completed") {
-        const key = item.id || [...activeTools.keys()].find((candidate) => candidate.startsWith(`${item.type}:`));
-        const started = activeTools.get(key);
-        if (started !== undefined) {
-          toolMs += Math.max(0, observedAt - started.observedAt);
-          if (verificationSet.has(started.command) && Number.isInteger(item.exit_code)) {
-            const serializedOutput = String(item.aggregated_output ?? item.output ?? "");
-            verificationResults.push({
-              command: started.command,
-              exitCode: item.exit_code,
-              startedAt: started.startedAt,
-              completedAt: new Date(observedAt).toISOString(),
-              outputDigest: createHash("sha256").update(serializedOutput).digest("hex"),
-              outputSummary: clipped(serializedOutput, 1_000),
-            });
-          }
-          activeTools.delete(key);
-        }
-        const server = String(item.server || item.server_name || "").replace(/^mcp__/, "");
-        const tool = String(item.tool || item.name || item.tool_name || "").replace(/^mcp__github_review__/, "");
-        if (item.type === "mcp_tool_call"
-          && server === "github_review"
-          && tool === "submit_pr_review"
-          && !item.error
-          && String(item.status || "").toLowerCase() === "completed") {
-          reviewPublished = true;
-        }
-      }
-      if (event.type === "thread.started" && event.thread_id) sessionId = event.thread_id;
-      if (event.type === "item.completed" && event.item?.type === "agent_message" && event.item.text?.trim()) {
-        finalMessage = event.item.text.trim();
-      }
-      if (event.type === "error" || event.type === "turn.failed") {
-        eventError = eventErrorText(event);
-      }
-      const summary = eventSummary(event);
-      if (summary) onProgress(summary);
-    };
+  let settleTurn;
+  let failTurn;
+  let turnSettled = false;
+  const turnDone = new Promise((resolveTurn, rejectTurn) => { settleTurn = resolveTurn; failTurn = rejectTurn; });
+  turnDone.catch(() => {});
 
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      buffer += chunk;
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) consume(line);
-    });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("error", (error) => {
-      finishStop();
-      rejectPromise(error);
-    });
-    child.on("close", (code, exitSignal) => {
-      finishStop();
-      consume(buffer);
-      if (stopping) {
-        const exit = `${stopping.signals.join(", then ")}; it exited with ${code ?? exitSignal}`;
-        if (stopping.reason === "turn_limit") {
-          rejectPromise(turnLimitError(turnLimit, exit));
-        } else {
-          rejectPromise(new Error(`Codex call was stopped because ${stopping.reason === "cancelled" ? "the MCP client cancelled it" : "the MCP client disconnected"}; the bridge sent Codex ${exit}.`));
-        }
-        return;
-      }
-      if (code !== 0 || eventError) {
-        const error = new Error(clipped(eventError || stderr.trim() || `Codex exited with ${code ?? exitSignal}.`));
-        error.modelOverloaded = isModelOverload(error.message);
-        rejectPromise(error);
-        return;
-      }
-      const totalMs = Date.now() - wallStartedAt;
-      resolvePromise({
-        content: clipped(finalMessage || "Codex returned no text."),
-        threadId: sessionId,
-        isError: false,
-        timing: {
-          totalMs,
-          firstResponseMs: firstEventMs,
-          toolMs,
-          toolCalls,
-          inferenceMs: Math.max(0, totalMs - toolMs),
-          inferenceEstimated: true,
-        },
-        verificationResults,
-        reviewPublished,
+  const onItem = (method, item, observedAt) => {
+    const key = item.id || `${item.type}:${toolCalls}`;
+    if (TOOL_ITEM_TYPES.has(item.type)) {
+      if (method === "item/started") runningTools.add(key);
+      else runningTools.delete(key);
+    }
+    if (TIMED_TOOL_TYPES.has(item.type) && method === "item/started") {
+      activeTools.set(key, {
+        observedAt,
+        startedAt: new Date(observedAt).toISOString(),
+        command: item.type === "commandExecution" ? String(item.command || "").trim() : null,
       });
-    });
+      toolCalls += 1;
+    } else if (TIMED_TOOL_TYPES.has(item.type) && method === "item/completed") {
+      const started = activeTools.get(key);
+      if (started !== undefined) {
+        toolMs += Math.max(0, observedAt - started.observedAt);
+        if (verificationSet.has(started.command) && Number.isInteger(item.exitCode)) {
+          const serializedOutput = String(item.aggregatedOutput ?? "");
+          verificationResults.push({
+            command: started.command,
+            exitCode: item.exitCode,
+            startedAt: started.startedAt,
+            completedAt: new Date(observedAt).toISOString(),
+            outputDigest: createHash("sha256").update(serializedOutput).digest("hex"),
+            outputSummary: clipped(serializedOutput, 1_000),
+          });
+        }
+        activeTools.delete(key);
+      }
+      const server = String(item.server || "").replace(/^mcp__/, "");
+      const tool = String(item.tool || "").replace(/^mcp__github_review__/, "");
+      if (item.type === "mcpToolCall"
+        && server === "github_review"
+        && tool === "submit_pr_review"
+        && !item.error
+        && String(item.status || "").toLowerCase() === "completed") {
+        reviewPublished = true;
+      }
+    }
+    if (method === "item/completed" && item.type === "agentMessage" && typeof item.text === "string" && item.text.trim()) {
+      finalMessage = item.text.trim();
+    }
+    const summary = itemSummary(method, item);
+    if (summary) onProgress(summary);
+  };
+
+  const onNotification = (method, params) => {
+    const eventThread = params.threadId ?? params.thread?.id ?? null;
+    if (!eventThread || (sessionId && eventThread !== sessionId)) return;
+    const observedAt = Date.now();
+    lastActivityAt = observedAt;
+    if (firstEventMs === null) firstEventMs = observedAt - wallStartedAt;
+    if (method === "turn/started") {
+      onProgress("Codex is analyzing the task.");
+    } else if (method === "item/started" || method === "item/completed") {
+      onItem(method, params.item || {}, observedAt);
+    } else if (method === "error") {
+      const text = turnErrorText(params.error) || "Codex reported an error.";
+      if (params.willRetry) {
+        onProgress(`Codex hit an error and is retrying: ${clipped(text, 300)}`);
+      } else {
+        eventError = text;
+        onProgress("Codex reported an error.");
+      }
+    } else if (method === "turn/completed") {
+      const turn = params.turn || {};
+      if (turnId && turn.id && turn.id !== turnId) return;
+      onProgress(turn.status === "completed" ? "Codex finished the turn." : `Codex turn ended: ${turn.status || "unknown"}.`);
+      turnSettled = true;
+      settleTurn(turn);
+    }
+  };
+
+  const server = new CodexAppServer({
+    binary: CODEX_BIN,
+    cwd: actualCwd,
+    env: { ...process.env, CODEX_BRIDGE_ACTIVE: "1" },
+    onNotification,
   });
+  server.exited.then((info) => {
+    if (turnSettled) return;
+    const detail = server.stderrTail();
+    const error = new Error(clipped(`Codex app-server exited with ${info.error?.message || info.code || info.signal} before the turn finished.${detail ? ` ${detail}` : ""}`));
+    error.modelOverloaded = isModelOverload(error.message);
+    failTurn(error);
+  });
+
+  // Set when the bridge itself stops Codex: at the turn limit, at the idle limit, on
+  // cancellation, or when the MCP client disconnects. The bridge first interrupts the
+  // running turn (turn/interrupt), so Codex ends it and its commands and records the turn as
+  // interrupted, then ends the app-server: stdin EOF, SIGTERM, SIGKILL, one grace each.
+  let stopping = null;
+  const stop = (reason) => {
+    if (stopping || finished || !server.running) return stopping?.done;
+    stopping = { reason, steps: [] };
+    const what = {
+      turn_limit: `Codex reached the ${turnLimit?.budgetSeconds} s turn limit`,
+      idle: `Codex produced no app-server event for ${idleTimeoutSeconds} s while no tool was running`,
+      cancelled: "The MCP client cancelled the Codex call",
+      disconnected: "The MCP client disconnected",
+    }[reason];
+    const message = `${what}; the bridge is interrupting the Codex turn (turn/interrupt), then ends the app-server (pid ${server.pid}): stdin EOF, SIGTERM and SIGKILL, ${TERMINATE_GRACE_MS} ms apart.`;
+    logLine(message);
+    onProgress(message);
+    stopping.done = (async () => {
+      if (!turnId && turnStart) {
+        await Promise.race([turnStart.then(() => {}, () => {}), delay(TERMINATE_GRACE_MS)]);
+      }
+      if (turnId && !turnSettled && server.running) {
+        try {
+          await server.request("turn/interrupt", { threadId: sessionId, turnId }, { timeoutMs: TERMINATE_GRACE_MS });
+          stopping.steps.push(`sent turn/interrupt for turn ${turnId}`);
+        } catch (error) {
+          stopping.steps.push(`turn/interrupt failed (${error.message})`);
+        }
+        const ended = await Promise.race([turnDone.then((turn) => turn.status || "ended", () => null), delay(TERMINATE_GRACE_MS).then(() => undefined)]);
+        stopping.steps.push(ended === undefined
+          ? `the turn had not ended ${TERMINATE_GRACE_MS} ms later`
+          : ended ? `the turn ended ${ended}` : "the app-server exited first");
+      }
+      const closed = await server.close({ graceMs: TERMINATE_GRACE_MS });
+      stopping.steps.push(`ended the app-server (${closed.steps.length ? closed.steps.join(", then ") : "already exited"}; exit ${closed.code ?? closed.signal ?? "unknown"})`);
+      logLine(`Codex stop (${reason}): ${stopping.steps.join("; ")}.`);
+    })();
+    return stopping.done;
+  };
+  const run = { stop };
+  activeCodexRuns.add(run);
+  const deadlineTimer = turnLimit
+    ? setTimeout(() => stop("turn_limit"), Math.max(0, turnLimit.deadlineAt - Date.now()))
+    : null;
+  deadlineTimer?.unref?.();
+  const idleMs = idleTimeoutSeconds * 1000;
+  const idleTimer = setInterval(() => {
+    if (stopping || finished) return;
+    const now = Date.now();
+    if (runningTools.size) {
+      lastActivityAt = now;
+      return;
+    }
+    if (now - lastActivityAt >= idleMs) stop("idle");
+  }, Math.max(50, Math.min(Math.floor(idleMs / 4), 15_000)));
+  idleTimer.unref?.();
+  const onAbort = () => stop("cancelled");
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const stoppedError = () => {
+    const exit = stopping.steps.join(", then ");
+    if (stopping.reason === "turn_limit") return turnLimitError(turnLimit, exit);
+    if (stopping.reason === "idle") return idleLimitError(idleTimeoutSeconds, exit);
+    return new Error(`Codex call was stopped because ${stopping.reason === "cancelled" ? "the MCP client cancelled it" : "the MCP client disconnected"}; the bridge ${exit}.`);
+  };
+
+  try {
+    await server.initialize();
+    lastActivityAt = Date.now();
+    const threadParams = { cwd: actualCwd, sandbox, approvalPolicy };
+    if (config && Object.keys(config).length) threadParams.config = config;
+    if (model) threadParams.model = model;
+    const opened = threadId
+      ? await server.request("thread/resume", { threadId, ...threadParams })
+      : await server.request("thread/start", threadParams);
+    sessionId = opened.thread?.id || threadId;
+    if (!sessionId) throw new Error("Codex app-server returned no thread id.");
+    lastActivityAt = Date.now();
+    if (firstEventMs === null) firstEventMs = lastActivityAt - wallStartedAt;
+    onProgress("Codex session started.");
+    if (stopping) throw new Error("stopped");
+    turnStart = server.request("turn/start", {
+      threadId: sessionId,
+      input: [{ type: "text", text: prompt, text_elements: [] }],
+    });
+    const started = await turnStart;
+    turnId = started.turn?.id || null;
+    const turn = await turnDone;
+    if (stopping) throw new Error("stopped");
+    finished = true;
+    if (turn.status !== "completed") {
+      const reason = turnErrorText(turn.error) || eventError
+        || (turn.status === "interrupted" ? "The Codex turn was interrupted outside the bridge." : `The Codex turn ended with status ${turn.status || "unknown"}.`);
+      const error = new Error(clipped(reason));
+      error.modelOverloaded = turn.error?.codexErrorInfo === "serverOverloaded" || isModelOverload(error.message);
+      throw error;
+    }
+    const totalMs = Date.now() - wallStartedAt;
+    return {
+      content: clipped(finalMessage || "Codex returned no text."),
+      threadId: sessionId,
+      turnId,
+      isError: false,
+      timing: {
+        totalMs,
+        firstResponseMs: firstEventMs,
+        toolMs,
+        toolCalls,
+        inferenceMs: Math.max(0, totalMs - toolMs),
+        inferenceEstimated: true,
+      },
+      verificationResults,
+      reviewPublished,
+    };
+  } catch (error) {
+    if (stopping) {
+      await stopping.done;
+      throw stoppedError();
+    }
+    if (error.modelOverloaded === undefined) error.modelOverloaded = isModelOverload(error.message || "");
+    throw error;
+  } finally {
+    finished = true;
+    clearTimeout(deadlineTimer);
+    clearInterval(idleTimer);
+    signal?.removeEventListener("abort", onAbort);
+    if (stopping) await stopping.done;
+    else await server.close({ graceMs: TERMINATE_GRACE_MS });
+    activeCodexRuns.delete(run);
+  }
 }
 
 async function runCodex({
@@ -343,6 +418,7 @@ async function runCodex({
   verificationCommands = [],
   onProgress,
   timeoutSeconds,
+  idleTimeoutSeconds,
   signal = null,
 }) {
   let configured;
@@ -397,6 +473,7 @@ async function runCodex({
         verificationCommands,
         onProgress,
         turnLimit,
+        idleTimeoutSeconds: idleTimeoutSeconds ?? IDLE_TIMEOUT_SECONDS,
         signal,
       });
       return {
@@ -431,8 +508,8 @@ async function runCodex({
 }
 
 const server = new McpServer(
-  { name: "codex-live-progress-bridge", version: "0.2.0" },
-  { instructions: "Use codex for a new delegated turn and codex-reply with the returned threadId for continuation. Structured Codex lifecycle events are forwarded as progress notifications." },
+  { name: "codex-live-progress-bridge", version: "0.3.0" },
+  { instructions: "Use codex for a new delegated turn and codex-reply with the returned threadId for continuation. Turns run through codex app-server; structured Codex lifecycle events are forwarded as progress notifications, and cancelling the call interrupts the running turn." },
 );
 
 const configSchema = z.record(z.string(), z.unknown()).default({});
@@ -448,7 +525,10 @@ const newTurnInput = {
   ),
   verificationCommands: z.array(z.string().trim().min(1).max(500)).max(20).default([]),
   timeoutSeconds: z.number().int().min(1).max(14400).optional().describe(
-    "Wall-clock limit for this turn per permitted model attempt. At the limit the bridge stops Codex (SIGTERM, then SIGKILL after a grace period) and returns a timeout error. Omit for no bridge-side limit.",
+    "Wall-clock limit for this turn per permitted model attempt. At the limit the bridge interrupts the Codex turn (turn/interrupt), ends the app-server, and returns a timeout error. Omit for no bridge-side limit.",
+  ),
+  idleTimeoutSeconds: z.number().int().min(1).max(14400).optional().describe(
+    "Interrupt the turn when Codex sends no app-server event for this long while no tool is running. Every event renews it; a running command or tool suspends it. Default CODEX_BRIDGE_IDLE_TIMEOUT_SECONDS or 900.",
   ),
 };
 
@@ -481,6 +561,7 @@ async function runWithProgress(input, extra, threadId) {
       verificationCommands: input.verificationCommands || [],
       onProgress: notify,
       timeoutSeconds: input.timeoutSeconds,
+      idleTimeoutSeconds: input.idleTimeoutSeconds,
       signal: extra?.signal || null,
     });
   } finally {
@@ -511,21 +592,25 @@ server.registerTool("codex-reply", {
   },
 }, async ({ threadId, ...input }, extra) => toolResponse(await runWithProgress(input, extra, threadId)));
 
-// Stop owned Codex processes when the MCP client goes away (stdin closes or the
-// client's transport sends SIGTERM) instead of orphaning them, then exit.
+// Interrupt owned Codex turns and end their app-servers when the MCP client goes away
+// (stdin closes, or SIGTERM/SIGINT/SIGHUP) instead of orphaning them, then exit.
 let shuttingDown = false;
 function shutdown(reason, exitCode) {
   if (shuttingDown) return;
   shuttingDown = true;
-  if (activeCodexRuns.size) logLine(`${reason}; stopping ${activeCodexRuns.size} running Codex process(es).`);
-  for (const run of activeCodexRuns) run.stop("disconnected");
-  const exitWhenIdle = setInterval(() => {
-    if (!activeCodexRuns.size) process.exit(exitCode);
-  }, 50);
-  setTimeout(() => process.exit(exitCode), TERMINATE_GRACE_MS + 1_000).unref();
-  exitWhenIdle.unref?.();
+  if (activeCodexRuns.size) logLine(`${reason}; stopping ${activeCodexRuns.size} running Codex turn(s).`);
+  const stops = [...activeCodexRuns].map((run) => run.stop("disconnected"));
+  Promise.allSettled(stops).then(() => {
+    const exitWhenIdle = setInterval(() => {
+      if (!activeCodexRuns.size) process.exit(exitCode);
+    }, 50);
+    exitWhenIdle.unref?.();
+  });
+  setTimeout(() => process.exit(exitCode), TERMINATE_GRACE_MS * 4 + 1_000).unref();
 }
 process.stdin.once("end", () => shutdown("MCP client closed stdin", 0));
 process.once("SIGTERM", () => shutdown("Received SIGTERM", 143));
+process.once("SIGINT", () => shutdown("Received SIGINT", 130));
+process.once("SIGHUP", () => shutdown("Received SIGHUP", 129));
 
 await server.connect(new StdioServerTransport());

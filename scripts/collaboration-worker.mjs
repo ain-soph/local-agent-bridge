@@ -68,6 +68,14 @@ import {
   shouldRecoverProviderExhaustion,
 } from "../src/provider-failover.mjs";
 
+
+// cancel_collaboration asks a live worker to stop cooperatively (SIGUSR2) before it reaps the
+// process tree: every in-flight provider call is aborted, so its adapter receives the MCP
+// cancellation and interrupts the running turn (Codex: turn/interrupt) instead of being killed.
+const activeProviderCalls = new Set();
+process.on("SIGUSR2", () => {
+  for (const controller of activeProviderCalls) controller.abort(new Error("cancel_collaboration requested a cooperative stop."));
+});
 const runtimeRoot = realpathSync(
   process.env.BRIDGE_RUNTIME_ROOT || process.env.BRIDGE_ROOT || fileURLToPath(new URL("..", import.meta.url)),
 );
@@ -762,7 +770,13 @@ try {
         }, 5_000);
         heartbeat.unref?.();
         let activeCommand = null;
-        const response = await pool.send(call, async (progress) => {
+        // Progress writes run one at a time and finish before the call's outcome is
+        // recorded, so the transcript keeps a provider's last progress (for example how it
+        // was stopped) ahead of the turn result.
+        let progressWrites = Promise.resolve();
+        const callAbort = new AbortController();
+        activeProviderCalls.add(callAbort);
+        const recordProviderProgress = async (progress) => {
           const incoming = progress.summary?.trim().slice(0, 500);
           if (incoming) {
             progressEventCount += 1;
@@ -821,6 +835,13 @@ try {
               total: progress.total,
             });
           }
+        };
+        const response = await pool.send(call, (progress) => {
+          progressWrites = progressWrites.then(() => recordProviderProgress(progress)).catch(() => {});
+          return progressWrites;
+        }, { signal: callAbort.signal }).finally(() => {
+          activeProviderCalls.delete(callAbort);
+          return progressWrites;
         });
         if (heartbeat) clearInterval(heartbeat);
         const completedAt = new Date().toISOString();

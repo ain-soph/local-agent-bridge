@@ -152,13 +152,19 @@ function assertDefiniteTurnTimeout(run) {
   assert.ok(unavailable, describe(run));
   assert.match(unavailable.reason, /Codex delegation timed out after the 1 s turn limit/);
   // The stop is logged in the collaboration transcript before the turn fails.
-  assert.ok(run.events.some((event) => event.type === "agent_progress" && /turn limit[^\n]*SIGTERM/i.test(event.summary || "")), describe(run));
+  assert.ok(run.events.some((event) => event.type === "agent_progress" && /turn limit[^\n]*turn\/interrupt/i.test(event.summary || "")), describe(run));
   // No provider-owned process is left behind.
   const started = run.records.find((entry) => entry.event === "started");
   assert.ok(started, describe(run));
   assert.equal(processAlive(started.pid), false, `${run.name}: fake Codex pid ${started.pid} is still running`);
-  assert.ok(run.records.some((entry) => entry.event === "SIGTERM"), `${run.name}: Codex did not receive SIGTERM first`);
+  assertInterruptedFirst(run);
   assert.ok(!run.records.some((entry) => entry.event === "completed"), describe(run));
+}
+
+// The bridge interrupts the turn over JSON-RPC before it signals anything.
+function assertInterruptedFirst(run) {
+  const stops = run.records.filter((entry) => ["interrupt", "eof", "SIGTERM"].includes(entry.event)).map((entry) => entry.event);
+  assert.equal(stops[0], "interrupt", `${run.name}: Codex did not receive turn/interrupt first (${stops.join(", ")})`);
 }
 
 const toolSchemas = async () => {
@@ -177,8 +183,8 @@ const toolSchemas = async () => {
   }
 };
 
-// Direct MCP check: when the caller gives up on a Codex call, the bridge must stop
-// the Codex process it owns instead of leaving it running unobserved.
+// Direct MCP check: when the caller gives up on a Codex call, the bridge must interrupt
+// the turn and end the app-server it owns instead of leaving it running unobserved.
 async function abortedCall() {
   const recordFile = join(temporary, "aborted-call.records.jsonl");
   const client = new Client({ name: "provider-turn-timeout-abort-test", version: "1" });
@@ -194,11 +200,12 @@ async function abortedCall() {
       arguments: { prompt: "wait", cwd: workspace, sandbox: "read-only", "approval-policy": "never", config: {} },
     }, undefined, { timeout: 700 }), /timed out/i);
     const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline && !(await records(recordFile)).some((entry) => entry.event === "SIGTERM")) {
+    while (Date.now() < deadline && !(await records(recordFile)).some((entry) => entry.event === "eof")) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
     const observed = await records(recordFile);
-    assert.ok(observed.some((entry) => entry.event === "SIGTERM"), "a cancelled Codex call must stop its Codex process");
+    assert.deepEqual(observed.filter((entry) => ["interrupt", "eof", "SIGTERM"].includes(entry.event)).map((entry) => entry.event), ["interrupt", "eof"],
+      "a cancelled Codex call must interrupt its turn, then close the app-server without signals");
     const started = observed.find((entry) => entry.event === "started");
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
     assert.equal(processAlive(started.pid), false);
@@ -208,7 +215,8 @@ async function abortedCall() {
 }
 
 try {
-  const [schemas, withinLimit, silentPastLimit, chattyPastLimit, stubbornPastLimit] = await Promise.all([
+  const idleEnv = { CODEX_BRIDGE_IDLE_TIMEOUT_SECONDS: "1" };
+  const [schemas, withinLimit, silentPastLimit, chattyPastLimit, stubbornPastLimit, streamingPastIdle, silentToolPastIdle, stuckPastIdle] = await Promise.all([
     toolSchemas(),
     // 1. A silent turn that stays inside its limit completes, however quiet it is.
     runWorker("silent-within-limit", { turnTimeoutSeconds: 4, fakeEnv: { FAKE_CODEX_TURN_MS: "2500" } }),
@@ -216,11 +224,17 @@ try {
     runWorker("silent-past-limit", { turnTimeoutSeconds: 1, fakeEnv: { FAKE_CODEX_TURN_MS: "9000" } }),
     // 3. Progress does not stretch a turn past its limit or defer the decision.
     runWorker("progress-past-limit", { turnTimeoutSeconds: 1, fakeEnv: { FAKE_CODEX_TURN_MS: "9000", FAKE_CODEX_PROGRESS_EVERY_MS: "250" } }),
-    // 4. A Codex that ignores SIGTERM is killed after the shutdown grace period.
-    runWorker("sigterm-ignored", { turnTimeoutSeconds: 1, fakeEnv: { FAKE_CODEX_TURN_MS: "9000", FAKE_CODEX_IGNORE_SIGTERM: "1" } }),
+    // 4. A Codex that ignores the interrupt, stdin EOF and SIGTERM is killed after the grace periods.
+    runWorker("unresponsive", { turnTimeoutSeconds: 1, fakeEnv: { FAKE_CODEX_TURN_MS: "9000", FAKE_CODEX_IGNORE_INTERRUPT: "1", FAKE_CODEX_IGNORE_EOF: "1", FAKE_CODEX_IGNORE_SIGTERM: "1" } }),
+    // 5. Idle limit 1 s: a model that keeps streaming for 3 s is never idle and completes.
+    runWorker("streaming-past-idle", { turnTimeoutSeconds: 8, fakeEnv: { ...idleEnv, FAKE_CODEX_TURN_MS: "3000", FAKE_CODEX_STREAM_EVERY_MS: "200" } }),
+    // 6. Idle limit 1 s: a silent 3 s command (queue wait) suspends the idle limit and completes.
+    runWorker("silent-tool-past-idle", { turnTimeoutSeconds: 8, fakeEnv: { ...idleEnv, FAKE_CODEX_TURN_MS: "3000" } }),
+    // 7. Idle limit 1 s: a stuck turn (no event, no tool) is interrupted long before its 8 s turn limit.
+    runWorker("stuck-past-idle", { turnTimeoutSeconds: 8, fakeEnv: { ...idleEnv, FAKE_CODEX_STUCK: "1" } }),
   ]);
 
-  if (process.env.TURN_TIMEOUT_TEST_DEBUG) for (const run of [withinLimit, silentPastLimit, chattyPastLimit, stubbornPastLimit]) console.error(describe(run));
+  if (process.env.TURN_TIMEOUT_TEST_DEBUG) for (const run of [withinLimit, silentPastLimit, chattyPastLimit, stubbornPastLimit, streamingPastIdle, silentToolPastIdle, stuckPastIdle]) console.error(describe(run));
 
   const failures = [];
   const check = async (name, fn) => {
@@ -252,7 +266,7 @@ try {
 
   // Enforced at the configured limit plus the shutdown windows, not after an inactivity window.
   const enforcementBoundMs = 1_000 + Number(baseEnv.BRIDGE_PROVIDER_DEADLINE_GRACE_MS) + 3_000;
-  await check("a silent turn past its limit fails definitively (not indeterminate), Codex stopped with SIGTERM", () => {
+  await check("a silent turn past its limit fails definitively (not indeterminate), Codex interrupted first", () => {
     assertDefiniteTurnTimeout(silentPastLimit);
     assert.ok(silentPastLimit.elapsedMs < enforcementBoundMs, `took ${silentPastLimit.elapsedMs} ms`);
   });
@@ -261,12 +275,31 @@ try {
     assert.ok(chattyPastLimit.events.filter((event) => event.type === "agent_progress").length >= 2, describe(chattyPastLimit));
     assert.ok(chattyPastLimit.elapsedMs < enforcementBoundMs, `took ${chattyPastLimit.elapsedMs} ms`);
   });
-  await check("a Codex that ignores SIGTERM is killed after the grace period and the failure says so", () => {
+  await check("a Codex that ignores the interrupt, EOF and SIGTERM is killed after the grace periods and the failure says so", () => {
     assertDefiniteTurnTimeout(stubbornPastLimit);
     assert.match(stubbornPastLimit.state.error, /SIGKILL/, describe(stubbornPastLimit));
     assert.ok(stubbornPastLimit.elapsedMs < enforcementBoundMs, `took ${stubbornPastLimit.elapsedMs} ms`);
   });
-  await check("a cancelled Codex MCP call stops its Codex process", abortedCall);
+  await check("a cancelled Codex MCP call interrupts its turn and ends the app-server", abortedCall);
+  const assertCompleted = (run) => {
+    assert.equal(run.state.status, "turn_limit", describe(run));
+    assert.equal(run.state.error, null, describe(run));
+    assert.ok(run.records.some((entry) => entry.event === "completed"), describe(run));
+    assert.ok(!run.records.some((entry) => entry.event === "interrupt"), describe(run));
+    const started = run.records.find((entry) => entry.event === "started");
+    assert.equal(processAlive(started.pid), false, `${run.name}: app-server pid ${started.pid} outlived its turn`);
+  };
+  await check("events renew the idle limit: a turn streaming for 3x the idle limit completes", () => assertCompleted(streamingPastIdle));
+  await check("a running tool suspends the idle limit: a silent 3 s command completes under a 1 s idle limit", () => assertCompleted(silentToolPastIdle));
+  await check("a stuck turn (no event, no tool) fails definitively at the idle limit, interrupted first", () => {
+    assert.notEqual(stuckPastIdle.state.status, "indeterminate", describe(stuckPastIdle));
+    assert.equal(stuckPastIdle.state.status, "failed", describe(stuckPastIdle));
+    assert.match(stuckPastIdle.state.error || "", /made no progress for 1 s/, describe(stuckPastIdle));
+    assertInterruptedFirst(stuckPastIdle);
+    assert.ok(stuckPastIdle.elapsedMs < 6_000, `took ${stuckPastIdle.elapsedMs} ms`);
+    const started = stuckPastIdle.records.find((entry) => entry.event === "started");
+    assert.equal(processAlive(started.pid), false);
+  });
   await check("the client deadline is the turn limit x attempts + grace, with no progress dependence", () => {
     assert.equal(providerCallTimeoutMs({ turnTimeoutSeconds: 7_200 }), 7_200_000 + PROVIDER_DEADLINE_GRACE_MS);
     assert.equal(providerCallTimeoutMs({ turnTimeoutSeconds: 14_400, fallbackSlots: 1, graceMs: 0 }), 28_800_000);
@@ -276,13 +309,18 @@ try {
       const reason = `codex MCP call failed: Codex delegation timed out after the ${seconds} s turn limit (turnTimeoutSeconds ${seconds} s x 1 model attempt).`;
       assert.equal(classifyProviderFailure(new Error(reason)), "transport", reason);
     }
+    const idle = "codex MCP call failed: Codex delegation made no progress for 429 s: no app-server event arrived while no tool was running (idle limit 429 s).";
+    assert.equal(classifyProviderFailure(new Error(idle)), "transport", idle);
   });
 
   console.log(JSON.stringify({
     withinLimit: { status: withinLimit.state.status, elapsedMs: withinLimit.elapsedMs },
     silentPastLimit: { status: silentPastLimit.state.status, elapsedMs: silentPastLimit.elapsedMs, error: String(silentPastLimit.state.error).split("\n")[0] },
     progressPastLimit: { status: chattyPastLimit.state.status, elapsedMs: chattyPastLimit.elapsedMs, error: String(chattyPastLimit.state.error).split("\n")[0] },
-    sigtermIgnored: { status: stubbornPastLimit.state.status, elapsedMs: stubbornPastLimit.elapsedMs, error: String(stubbornPastLimit.state.error).split("\n")[0] },
+    unresponsive: { status: stubbornPastLimit.state.status, elapsedMs: stubbornPastLimit.elapsedMs, error: String(stubbornPastLimit.state.error).split("\n")[0] },
+    streamingPastIdle: { status: streamingPastIdle.state.status, elapsedMs: streamingPastIdle.elapsedMs },
+    silentToolPastIdle: { status: silentToolPastIdle.state.status, elapsedMs: silentToolPastIdle.elapsedMs },
+    stuckPastIdle: { status: stuckPastIdle.state.status, elapsedMs: stuckPastIdle.elapsedMs, error: String(stuckPastIdle.state.error).split("\n")[0] },
   }, null, 2));
   if (failures.length) {
     console.log(`${failures.length} check(s) failed`);

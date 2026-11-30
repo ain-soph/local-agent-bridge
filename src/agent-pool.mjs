@@ -493,7 +493,7 @@ export function createAgentPool({
         return { agent, available: false, reason: error?.message || String(error) };
       }
     },
-    async send({ agent, prompt, sessionId, mode, browser }, onProgress = () => {}) {
+    async send({ agent, prompt, sessionId, mode, browser }, onProgress = () => {}, { signal = null } = {}) {
       const writerContext = mode === "work" && githubBuilder
         ? await writerBuilderContext(agent)
         : null;
@@ -640,6 +640,7 @@ export function createAgentPool({
         timeout: callTimeoutMs,
         maxTotalTimeout: callTimeoutMs,
         resetTimeoutOnProgress: false,
+        ...(signal ? { signal } : {}),
         onprogress: (progress) => onProgress({
           at: new Date().toISOString(),
           progress: progress.progress,
@@ -652,6 +653,13 @@ export function createAgentPool({
       try {
         result = await client.callTool(request, undefined, callOptions);
       } catch (error) {
+        // A cooperative cancellation: the MCP client sent notifications/cancelled, and the
+        // adapter interrupts its turn. This is a definite stop, not a provider failure.
+        if (signal?.aborted) {
+          const cancelled = new Error(`${agent} call was cancelled: ${signal.reason?.message || signal.reason || "cancelled"}`);
+          cancelled.cancelled = true;
+          throw cancelled;
+        }
         // Only this backstop can produce an MCP timeout: the provider did not answer
         // even after its own limit plus the grace, so its execution state is unknown.
         if (/timed out|timeout|transport closed|connection closed/i.test(error?.message || String(error))) {
