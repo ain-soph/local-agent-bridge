@@ -22,6 +22,7 @@ import {
   waitForCollaborationChange,
 } from "./collaboration-store.mjs";
 import { reapProcessTree, requestCooperativeStop } from "./process-reaper.mjs";
+import { requestSteer } from "./collaboration-steer.mjs";
 import { DEFAULT_AGENTS, KNOWN_AGENTS, validateAgents, WRITER_AGENTS } from "./talk-protocol.mjs";
 import { createWorktree, isSafeWorkerPid, preflight, selectRoles } from "./operations.mjs";
 import { adoptExistingWriterCheckout, cleanupWriterCheckout, isLinkedGitCheckout, prepareWriterCheckout, recoverWriterCheckout } from "./writer-checkout.mjs";
@@ -2956,6 +2957,43 @@ server.registerTool(
     await appendEvent(WORKSPACE_ROOT, id, { type: "decision_recorded", at: recordedAt, receipt });
     if (receipt.action === "needs_user") await enqueueCoordinatorWake(WORKSPACE_ROOT, id);
     return toolResponse({ collaborationId: id, receipt, status: state.status });
+  },
+);
+
+server.registerTool(
+  "steer_collaboration",
+  {
+    title: "Steer a running Codex turn",
+    description: "Send a correction into the Codex turn that this collaboration is running right now (Codex app-server turn/steer), without cancelling or restarting it. Codex reads the message at its next step and continues the same turn. Fails explicitly when the collaboration has no running provider turn or the running provider is not Codex; use continue_collaboration once the collaboration has stopped.",
+    inputSchema: {
+      collaborationId,
+      message: z.string().trim().min(1).max(20_000).describe("The correction or extra instruction for the running turn."),
+    },
+  },
+  async ({ collaborationId: id, message }) => {
+    const current = await readCollaboration(WORKSPACE_ROOT, id);
+    const activeCall = current.runtime?.activeCall || null;
+    if (!["running", "recovering"].includes(current.status) || !activeCall) {
+      throw new Error(`Collaboration ${id} is ${current.status} with no provider turn in progress; steer_collaboration needs a running Codex turn. Use continue_collaboration once it has stopped.`);
+    }
+    if (activeCall.agent !== "codex") {
+      throw new Error(`Collaboration ${id} is running a ${activeCall.agent} turn; steering a running turn is supported only for Codex.`);
+    }
+    if (activeCall.phase === "waiting_capacity") {
+      throw new Error(`Collaboration ${id} is waiting for Codex capacity; the turn has not started, so there is nothing to steer yet.`);
+    }
+    if (!(isSafeWorkerPid(current.workerPid) && processAlive(current.workerPid))) {
+      throw new Error(`Collaboration ${id} has no live worker process; nothing can receive the steering message.`);
+    }
+    const answer = await requestSteer({ root: WORKSPACE_ROOT, id, message });
+    if (!answer.ok) throw new Error(answer.error || "The steering message was not delivered.");
+    return toolResponse({
+      collaborationId: id,
+      steered: true,
+      agent: answer.agent || "codex",
+      threadId: answer.threadId || null,
+      turnId: answer.turnId || null,
+    });
   },
 );
 

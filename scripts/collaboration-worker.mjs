@@ -67,6 +67,7 @@ import {
   providerFailuresSummary,
   shouldRecoverProviderExhaustion,
 } from "../src/provider-failover.mjs";
+import { answerSteer, takeSteerRequests } from "../src/collaboration-steer.mjs";
 
 
 // cancel_collaboration asks a live worker to stop cooperatively (SIGUSR2) before it reaps the
@@ -84,6 +85,47 @@ const workspaceRoot = realpathSync(
 );
 const id = process.argv[2];
 if (!id) throw new Error("A collaboration ID is required.");
+
+// steer_collaboration: the broker leaves steering requests in the collaboration's steer
+// directory; this worker claims each one and forwards it to the provider call in flight (Codex:
+// app-server turn/steer through the bridge), answering explicitly when there is no running
+// call or the provider cannot be steered. The answer and an event record the outcome.
+let steerTarget = null;
+let steerBusy = false;
+const steerTimer = setInterval(async () => {
+  if (steerBusy) return;
+  steerBusy = true;
+  try {
+    for (const request of await takeSteerRequests({ root: workspaceRoot, id })) {
+      const target = steerTarget;
+      let answer;
+      if (!target || !pool) {
+        answer = { ok: false, delivered: false, error: "No provider turn is running in this collaboration; nothing to steer. Use continue_collaboration once it stops." };
+      } else if (target.agent !== "codex") {
+        answer = { ok: false, delivered: false, agent: target.agent, error: `Steering a running turn is supported only for Codex; the running provider is ${target.agent}.` };
+      } else {
+        try {
+          answer = { ok: true, delivered: true, agent: "codex", ...await pool.steer("codex", { message: request.message }) };
+        } catch (error) {
+          answer = { ok: false, delivered: false, agent: "codex", error: error.message };
+        }
+      }
+      await answerSteer({ root: workspaceRoot, id, requestId: request.requestId, answer });
+      await appendEvent(workspaceRoot, id, {
+        type: answer.ok ? "agent_steered" : "steer_rejected",
+        at: new Date().toISOString(),
+        agent: answer.agent || null,
+        requestId: request.requestId,
+        message: redactSecretsAndInjectionFromText(request.message).slice(0, 2_000),
+        turnId: answer.turnId || null,
+        error: answer.error || null,
+      }).catch(() => {});
+    }
+  } catch {} finally {
+    steerBusy = false;
+  }
+}, 500);
+steerTimer.unref?.();
 const EVIDENCE_ROOT = resolve(collaborationDirectory(workspaceRoot), "evidence");
 
 let releaseWorker = null;
@@ -836,11 +878,13 @@ try {
             });
           }
         };
+        steerTarget = { agent: call.agent };
         const response = await pool.send(call, (progress) => {
           progressWrites = progressWrites.then(() => recordProviderProgress(progress)).catch(() => {});
           return progressWrites;
         }, { signal: callAbort.signal }).finally(() => {
           activeProviderCalls.delete(callAbort);
+          steerTarget = null;
           return progressWrites;
         });
         if (heartbeat) clearInterval(heartbeat);

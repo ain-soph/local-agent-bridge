@@ -1,6 +1,6 @@
 // Shared engine for fake `codex app-server --stdio` fixtures: newline-delimited JSON-RPC
 // on stdin/stdout, with the subset of the protocol the bridge uses (initialize, thread/start,
-// thread/resume, turn/start, turn/interrupt). A fixture supplies runTurn(turn) to script the
+// thread/resume, turn/start, turn/steer, turn/interrupt). A fixture supplies runTurn(turn) to script the
 // turn's notifications. No model, no network, no real commands.
 
 import { appendFileSync } from "node:fs";
@@ -72,6 +72,12 @@ export function runFakeCodex({ runTurn, version = "fake-codex 1.0.0", threadIdFo
       const thread = { id: threadId, cwd: params.cwd || null, turns: [] };
       write({ id, result: { thread, model: params.model || "default", modelProvider: "fake", cwd: params.cwd || "/", approvalPolicy: params.approvalPolicy || "never", approvalsReviewer: "user", sandbox: { type: "readOnly" } } });
       emit("thread/started", { thread });
+      // Like Codex, a resumed thread replays its cumulative token usage under the previous turn.
+      const replayTotal = Number(process.env.FAKE_CODEX_RESUME_TOTAL_TOKENS || 0);
+      if (method === "thread/resume" && replayTotal > 0) {
+        const total = { totalTokens: replayTotal, inputTokens: replayTotal - 100, cachedInputTokens: Math.floor(replayTotal / 2), cacheWriteInputTokens: 0, outputTokens: 100, reasoningOutputTokens: 40 };
+        emit("thread/tokenUsage/updated", { threadId, turnId: "previous-turn", tokenUsage: { total, last: total, modelContextWindow: 258400 } });
+      }
       return;
     }
     if (method === "turn/start") {
@@ -90,6 +96,7 @@ export function runFakeCodex({ runTurn, version = "fake-codex 1.0.0", threadIdFo
         timers: [],
         done: false,
         interruptHandlers: [],
+        steerHandlers: [],
       };
       activeTurn = turn;
       write({ id, result: { turn: { id: turn.id, items: [], status: "inProgress", error: null } } });
@@ -106,10 +113,23 @@ export function runFakeCodex({ runTurn, version = "fake-codex 1.0.0", threadIdFo
         every: (ms, fn) => { const timer = setInterval(fn, ms); turn.timers.push(timer); return timer; },
         complete: (status = "completed", error = null) => finishTurn(turn, status, error),
         onInterrupt: (handler) => turn.interruptHandlers.push(handler),
+        onSteer: (handler) => turn.steerHandlers.push(handler),
         record,
         get done() { return turn.done; },
       };
       runTurn(context);
+      return;
+    }
+    if (method === "turn/steer") {
+      const text = params.input?.find((input) => input.type === "text")?.text || "";
+      record({ event: "steer", turnId: params.expectedTurnId, text });
+      const turn = activeTurn;
+      if (!turn || turn.id !== params.expectedTurnId) {
+        write({ id, error: { code: -32600, message: `no active turn ${params.expectedTurnId}` } });
+        return;
+      }
+      write({ id, result: { turnId: turn.id } });
+      for (const handler of turn.steerHandlers) handler(text);
       return;
     }
     if (method === "turn/interrupt") {

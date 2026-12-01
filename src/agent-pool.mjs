@@ -457,6 +457,19 @@ export function createAgentPool({
   }
 
   return {
+    // Mid-turn correction for the provider call in flight (Codex only: app-server turn/steer
+    // through the bridge's codex-steer tool). Uses the connected client, never starts one.
+    async steer(agent, { message, threadId = null } = {}) {
+      if (agent !== "codex") throw new Error(`Steering a running turn is supported only for Codex; the running provider is ${agent}.`);
+      const client = clients.codex;
+      if (!client) throw new Error("No Codex bridge is connected in this worker; there is no running Codex turn to steer.");
+      const result = await client.callTool({
+        name: "codex-steer",
+        arguments: { message, ...(threadId ? { threadId } : {}) },
+      }, undefined, { timeout: 60_000 });
+      if (result.isError) throw new Error(textFrom(result));
+      return result.structuredContent || { steered: true };
+    },
     async probe(agent) {
       try {
         const client = await clientFor(agent);

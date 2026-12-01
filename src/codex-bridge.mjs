@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { CodexAppServer } from "./codex-app-server.mjs";
+import { normalizeReportedCommand, verificationCommandIndex } from "./shell-command.mjs";
 import { loadConfiguredFallbackModels, normalizeFallbackModels } from "./model-fallbacks.mjs";
 import { resolveModelRoute } from "./model-policy.mjs";
 import { loadConfiguredCodexModel } from "./provider-model-settings.mjs";
@@ -176,9 +177,25 @@ async function runCodexAttempt({
   let finished = false;
   const activeTools = new Map();
   const runningTools = new Set();
-  const verificationSet = new Set(verificationCommands.map((command) => String(command).trim()));
+  // Codex reports commands wrapped in a login shell (/bin/zsh -lc '...'); match the unwrapped
+  // script exactly against the configured commands and record the configured spelling.
+  const verificationIndex = verificationCommandIndex(verificationCommands);
   const verificationResults = [];
   let reviewPublished = false;
+  // Token usage of this turn from thread/tokenUsage/updated. Its `total` is cumulative for the
+  // thread (a resumed thread first replays the previous turn's total), so this turn's usage is
+  // the growth of `total` across this turn's updates; with no earlier total, the first update's
+  // `last` (one model call) is its growth. totalTokens = inputTokens (including cached input)
+  // + outputTokens (including reasoning), the same basis as the Claude adapter's
+  // input + cache creation + cache read + output.
+  const USAGE_FIELDS = ["totalTokens", "inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens"];
+  const turnUsage = Object.fromEntries(USAGE_FIELDS.map((field) => [field, 0]));
+  let threadTotalSeen = null;
+  let tokenUsageUpdates = 0;
+  let startedTurnId = null;
+  // Turn ids of this attempt (turn/start, turn/started, and any id a steer answers with).
+  const ownTurnIds = new Set();
+  const steers = [];
 
   let settleTurn;
   let failTurn;
@@ -203,10 +220,12 @@ async function runCodexAttempt({
       const started = activeTools.get(key);
       if (started !== undefined) {
         toolMs += Math.max(0, observedAt - started.observedAt);
-        if (verificationSet.has(started.command) && Number.isInteger(item.exitCode)) {
+        const configuredCommand = started.command === null ? undefined : verificationIndex.get(normalizeReportedCommand(started.command));
+        if (configuredCommand !== undefined && Number.isInteger(item.exitCode)) {
           const serializedOutput = String(item.aggregatedOutput ?? "");
           verificationResults.push({
-            command: started.command,
+            command: configuredCommand,
+            reportedCommand: started.command,
             exitCode: item.exitCode,
             startedAt: started.startedAt,
             completedAt: new Date(observedAt).toISOString(),
@@ -239,7 +258,25 @@ async function runCodexAttempt({
     const observedAt = Date.now();
     lastActivityAt = observedAt;
     if (firstEventMs === null) firstEventMs = observedAt - wallStartedAt;
-    if (method === "turn/started") {
+    if (method === "thread/tokenUsage/updated") {
+      const total = params.tokenUsage?.total;
+      const last = params.tokenUsage?.last;
+      const ours = Boolean(params.turnId) && ownTurnIds.has(params.turnId);
+      if (ours && total) {
+        tokenUsageUpdates += 1;
+        for (const field of USAGE_FIELDS) {
+          const growth = threadTotalSeen
+            ? Number(total[field] || 0) - Number(threadTotalSeen[field] || 0)
+            : Number(last?.[field] || 0);
+          if (Number.isFinite(growth) && growth > 0) turnUsage[field] += growth;
+        }
+      }
+      if (total) threadTotalSeen = total;
+    } else if (method === "turn/started") {
+      if (!startedTurnId && params.turn?.id) {
+        startedTurnId = params.turn.id;
+        ownTurnIds.add(startedTurnId);
+      }
       onProgress("Codex is analyzing the task.");
     } else if (method === "item/started" || method === "item/completed") {
       onItem(method, params.item || {}, observedAt);
@@ -253,7 +290,7 @@ async function runCodexAttempt({
       }
     } else if (method === "turn/completed") {
       const turn = params.turn || {};
-      if (turnId && turn.id && turn.id !== turnId) return;
+      if (turn.id && ownTurnIds.size && !ownTurnIds.has(turn.id)) return;
       onProgress(turn.status === "completed" ? "Codex finished the turn." : `Codex turn ended: ${turn.status || "unknown"}.`);
       turnSettled = true;
       settleTurn(turn);
@@ -313,7 +350,33 @@ async function runCodexAttempt({
     })();
     return stopping.done;
   };
-  const run = { stop };
+  // Mid-turn correction (turn/steer): adds user input to the running turn without restarting it.
+  const steer = async (text) => {
+    if (finished || stopping || !server.running || turnSettled) {
+      throw new Error("The Codex turn has already ended; there is nothing to steer. Continue the collaboration instead.");
+    }
+    if (!turnId && turnStart) await Promise.race([turnStart.then(() => {}, () => {}), delay(TERMINATE_GRACE_MS)]);
+    const activeTurn = turnId || startedTurnId;
+    if (!activeTurn || turnSettled) throw new Error("The Codex turn has not started yet or has already ended; nothing to steer.");
+    const answer = await server.request("turn/steer", {
+      threadId: sessionId,
+      expectedTurnId: activeTurn,
+      input: [{ type: "text", text, text_elements: [] }],
+    }, { timeoutMs: TERMINATE_GRACE_MS * 3 });
+    lastActivityAt = Date.now();
+    const record = { at: new Date().toISOString(), turnId: answer.turnId || activeTurn, characters: text.length };
+    ownTurnIds.add(record.turnId);
+    steers.push(record);
+    logLine(`Steered Codex turn ${record.turnId} on thread ${sessionId} (${text.length} characters).`);
+    onProgress(`Codex received a steering message for the running turn (${text.length} characters).`);
+    return { threadId: sessionId, turnId: record.turnId };
+  };
+  const run = {
+    stop,
+    steer,
+    get threadId() { return sessionId; },
+    get turnId() { return turnId || startedTurnId; },
+  };
   activeCodexRuns.add(run);
   const deadlineTimer = turnLimit
     ? setTimeout(() => stop("turn_limit"), Math.max(0, turnLimit.deadlineAt - Date.now()))
@@ -361,6 +424,7 @@ async function runCodexAttempt({
     });
     const started = await turnStart;
     turnId = started.turn?.id || null;
+    if (turnId) ownTurnIds.add(turnId);
     const turn = await turnDone;
     if (stopping) throw new Error("stopped");
     finished = true;
@@ -387,6 +451,14 @@ async function runCodexAttempt({
       },
       verificationResults,
       reviewPublished,
+      usage: {
+        costUsd: 0,
+        tokens: turnUsage.totalTokens,
+        ...turnUsage,
+        updates: tokenUsageUpdates,
+        source: "codex app-server thread/tokenUsage/updated",
+      },
+      steers,
     };
   } catch (error) {
     if (stopping) {
@@ -591,6 +663,30 @@ server.registerTool("codex-reply", {
     ...newTurnInput,
   },
 }, async ({ threadId, ...input }, extra) => toolResponse(await runWithProgress(input, extra, threadId)));
+
+server.registerTool("codex-steer", {
+  title: "Steer running Codex turn",
+  description: "Send a correction into the Codex turn that a codex or codex-reply call of this bridge is running (app-server turn/steer), without cancelling it. Fails when no turn is running.",
+  inputSchema: {
+    message: z.string().trim().min(1).max(20_000),
+    threadId: z.string().min(1).optional().describe("Thread of the running turn; required only when this bridge runs more than one turn."),
+  },
+}, async ({ message, threadId }) => {
+  const fail = (text) => ({ content: [{ type: "text", text }], structuredContent: { steered: false, error: text }, isError: true });
+  const runs = [...activeCodexRuns].filter((run) => !threadId || run.threadId === threadId);
+  if (!runs.length) {
+    return fail(threadId
+      ? `No Codex turn is running on thread ${threadId} in this bridge.`
+      : "No Codex turn is running in this bridge; nothing to steer.");
+  }
+  if (runs.length > 1) return fail(`This bridge runs ${runs.length} Codex turns; pass threadId to choose one.`);
+  try {
+    const result = await runs[0].steer(message);
+    return { content: [{ type: "text", text: `Steered Codex turn ${result.turnId}.` }], structuredContent: { steered: true, ...result } };
+  } catch (error) {
+    return fail(error.message);
+  }
+});
 
 // Interrupt owned Codex turns and end their app-servers when the MCP client goes away
 // (stdin closes, or SIGTERM/SIGINT/SIGHUP) instead of orphaning them, then exit.
