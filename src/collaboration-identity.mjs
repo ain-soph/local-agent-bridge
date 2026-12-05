@@ -8,6 +8,7 @@ export const COLLABORATION_REUSE_DIMENSIONS = Object.freeze([
   "nativeChair",
   "explicitModels",
   "modelFallbacks",
+  "reasoningEffort",
   "allowClaudeFable",
   "handoffPath",
   "githubReviewerIdentityConstraints",
@@ -94,6 +95,7 @@ export function collaborationReuseCompatibility({
   chair = null,
   models = {},
   modelFallbacks = {},
+  reasoningEffort = {},
   allowClaudeFable = false,
   handoffPath = null,
   githubReview = null,
@@ -108,6 +110,7 @@ export function collaborationReuseCompatibility({
     nativeChair: nativeChairConstraints(chair),
     explicitModels: normalizeProviderValues(models),
     modelFallbacks: normalizeProviderValues(modelFallbacks, { lists: true }),
+    reasoningEffort: normalizeProviderValues(reasoningEffort),
     allowClaudeFable: allowClaudeFable === true,
     handoffPath: handoffPath ? resolve(workspace, handoffPath) : null,
     githubReviewerIdentityConstraints: reviewerIdentityConstraints(githubReview),
@@ -140,6 +143,7 @@ export function collaborationIdentity({
   chair = null,
   models = {},
   modelFallbacks = {},
+  reasoningEffort = {},
   allowClaudeFable = false,
   handoffPath = null,
 } = {}) {
@@ -157,12 +161,17 @@ export function collaborationIdentity({
     chair,
     models,
     modelFallbacks,
+    reasoningEffort,
     allowClaudeFable,
     handoffPath,
     githubReview,
     githubBuilder,
   });
-  return createHash("sha256").update(`${scope.join("\0")}\0${JSON.stringify(compatibility)}`).digest("hex");
+  // Without a reasoningEffort override the hash leaves the dimension out, so identities
+  // computed before the dimension existed (live resumeKey lanes) stay the same.
+  const { reasoningEffort: effort, ...hashed } = compatibility;
+  const identity = Object.keys(effort).length ? compatibility : hashed;
+  return createHash("sha256").update(`${scope.join("\0")}\0${JSON.stringify(identity)}`).digest("hex");
 }
 
 export function collaborationAlias(state = {}) {

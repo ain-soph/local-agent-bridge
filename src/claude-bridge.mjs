@@ -122,6 +122,7 @@ function runClaude({
   model,
   fallbackModels,
   allowFable = false,
+  effort = null,
   timeoutSeconds,
   resume,
   verificationCommands = [],
@@ -201,6 +202,7 @@ function runClaude({
     throw new Error(`Installed Claude ${CLAUDE_CAPABILITIES.version} lacks required --strict-mcp-config isolation; upgrade Claude Code before delegation.`);
   }
   if (resolvedModel && !CLAUDE_CAPABILITIES.model) throw new Error(`Installed Claude ${CLAUDE_CAPABILITIES.version} cannot select a model.`);
+  if (effort && !CLAUDE_CAPABILITIES.effort) throw new Error(`Installed Claude ${CLAUDE_CAPABILITIES.version} cannot set a reasoning effort (--effort).`);
   if (resume && !CLAUDE_CAPABILITIES.resume) throw new Error(`Installed Claude ${CLAUDE_CAPABILITIES.version} cannot resume a session.`);
   if (resolvedFallbackModels.length && !CLAUDE_CAPABILITIES.fallbackModel) {
     throw new Error(`Installed Claude ${CLAUDE_CAPABILITIES.version} cannot use the configured fallback model chain; upgrade Claude Code or remove the chain.`);
@@ -276,6 +278,7 @@ function runClaude({
   if (CLAUDE_CAPABILITIES.verbose) args.push("--verbose");
   if (resolvedModel) args.push("--model", resolvedModel);
   if (resolvedFallbackModels.length) args.push("--fallback-model", resolvedFallbackModels.join(","));
+  if (effort) args.push("--effort", effort);
   if (containedWritableRoots.length) args.push("--add-dir", ...containedWritableRoots);
   if (mode === "review") {
     const allowedTools = [
@@ -340,7 +343,9 @@ Work permission contract:
     const wallStartedAt = Date.now();
     const child = spawn(CLAUDE_BIN, args, {
       cwd: actualCwd,
-      env: { ...process.env, CLAUDE_BRIDGE_ACTIVE: "1" },
+      // An explicit effort also replaces an inherited CLAUDE_CODE_EFFORT_LEVEL, so the
+      // configured default cannot win over the per-call value.
+      env: { ...process.env, ...(effort ? { CLAUDE_CODE_EFFORT_LEVEL: effort } : {}), CLAUDE_BRIDGE_ACTIVE: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -502,6 +507,7 @@ Work permission contract:
           modelFallbacks: resolvedFallbackModels,
           fallbackManagedBy: resolvedFallbackModels.length ? "claude-cli" : null,
           modelPolicy: { ...modelPolicy, machine: machineModelPolicy },
+          reasoningEffort: effort || null,
           handoffPath: actualHandoffPath,
           timing,
           verificationResults,
@@ -522,6 +528,7 @@ Work permission contract:
           modelFallbacks: resolvedFallbackModels,
           fallbackManagedBy: resolvedFallbackModels.length ? "claude-cli" : null,
           modelPolicy: { ...modelPolicy, machine: machineModelPolicy },
+          reasoningEffort: effort || null,
           handoffPath: actualHandoffPath,
           timing: {
             totalMs,
@@ -564,6 +571,9 @@ const sharedInput = {
   ),
   fallbackModels: z.array(z.string().trim().min(1)).max(5).optional().describe(
     "Ordered Claude models passed to Claude Code's native --fallback-model overload handling. Omit to use ~/.config/local-agent-bridge/model-fallbacks.json; pass [] to disable configured fallbacks.",
+  ),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional().describe(
+    "Optional reasoning effort for this turn (--effort). Omit it to use the Claude Code settings or CLAUDE_CODE_EFFORT_LEVEL.",
   ),
   allowFable: z.boolean().default(false).describe(
     "Explicit Fable authorization. Set true only when the user's current request asks for Fable by name; saved settings and earlier requests do not count.",

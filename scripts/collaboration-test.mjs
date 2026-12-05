@@ -397,6 +397,7 @@ try {
     "nativeChair",
     "explicitModels",
     "modelFallbacks",
+    "reasoningEffort",
     "allowClaudeFable",
     "handoffPath",
     "githubReviewerIdentityConstraints",
@@ -987,6 +988,7 @@ try {
       agents: ["claude"],
       maxTurns: 2,
       modelFallbacks: { claude: ["claude-opus-4-6", "claude-sonnet-5"], codex: ["5.6 terra"] },
+      reasoningEffort: { claude: "xhigh", codex: "high" },
       providerFailover: { enabled: false, agents: ["claude"] },
       allowClaudeFable: true,
       verificationCommands: ["npm test"],
@@ -1011,6 +1013,10 @@ try {
     codex: ["5.6 terra"],
   });
   assert.equal(firstRun.allowClaudeFable, true);
+  assert.deepEqual(firstRun.reasoningEffort, { claude: "xhigh", codex: "high" });
+  assert.match(firstRun.turns[0].message, /"--effort","xhigh"/);
+  assert.match(firstRun.turns[0].message, /"effortEnv":"xhigh"/);
+  assert.deepEqual(firstRun.turns[0].metadata.modelRouting.reasoningEffort, { requested: "xhigh", effective: "xhigh" });
   assert.deepEqual(firstRun.providerFailover, { enabled: false, agents: ["claude"] });
   assert.match(firstRun.turns[0].message, /--fallback-model/);
   assert.match(firstRun.turns[0].message, /claude-opus-4-6,claude-sonnet-5/);
@@ -1213,6 +1219,8 @@ try {
     codex: ["5.6 base"],
   });
   assert.equal(secondRun.allowClaudeFable, false, "Fable authorization must not survive collaboration continuation");
+  assert.deepEqual(secondRun.reasoningEffort, { claude: "xhigh", codex: "high" }, "reasoning effort persists across continuation");
+  assert.match(secondRun.turns[2].message, /"--effort","xhigh"/);
   assert.deepEqual(secondRun.providerFailover, { enabled: false, agents: ["claude"] });
   assert.match(secondRun.turns[2].message, /Continue from this second app/);
   assert.match(secondRun.turns[2].message, /Bash\(npm test\)/, "Claude must retain narrow permission to challenge and rerun a reused receipt");
@@ -1232,10 +1240,17 @@ try {
   assert.notEqual(advancedEvidenceHead, initialEvidenceHead);
   const refreshedContinuation = await secondClient.callTool({
     name: "continue_collaboration",
-    arguments: { collaborationId: id, message: "Refresh after the checked-out head advanced.", additionalTurns: 1 },
+    arguments: { collaborationId: id, message: "Refresh after the checked-out head advanced.", additionalTurns: 1, reasoningEffort: { claude: "low" } },
   });
   assert.notEqual(refreshedContinuation.isError, true);
   const refreshedRun = await waitForStop(secondClient, id);
+  assert.deepEqual(refreshedRun.reasoningEffort, { claude: "low", codex: "high" }, "a continuation override merges per provider");
+  assert.match(refreshedRun.turns.at(-1).message, /"--effort","low"/);
+  const invalidEffort = await secondClient.callTool({
+    name: "continue_collaboration",
+    arguments: { collaborationId: id, message: "Invalid effort.", reasoningEffort: { codex: "max" } },
+  });
+  assert.equal(invalidEffort.isError, true, "Codex has no max effort");
   assert.equal(refreshedRun.runtime.turnCount, 5);
   assert.match(refreshedRun.task, new RegExp(advancedEvidenceHead));
   assert.doesNotMatch(refreshedRun.task, new RegExp(initialEvidenceHead), "continuation task must replace stale exact-head evidence");
@@ -1374,6 +1389,7 @@ try {
       maxTurns: 1,
       models: { codex: "5.6 sol" },
       modelFallbacks: { codex: ["5.6 terra"] },
+      reasoningEffort: { codex: "xhigh" },
     },
   });
   assert.notEqual(codexFallbackStarted.isError, true);
@@ -1387,6 +1403,8 @@ try {
     attemptedModels: ["5.6 sol", "5.6 terra"],
     fallbackModels: ["5.6 terra"],
     fallbackManagedBy: "bridge",
+    // The fallback attempt kept the collaboration's effort override (the fake app-server echoes it).
+    reasoningEffort: { requested: "xhigh", effective: "xhigh" },
   });
 
   heartbeatClient = await connect("collaboration-test-heartbeat", { FAKE_CLAUDE_DELAY_MS: "1200" });

@@ -17,8 +17,14 @@ const modernClaude = parseProviderHelp("claude", {
 assert.equal(modernClaude.fallbackModel, true);
 assert.equal(modernClaude.permissionMode, true);
 assert.equal(modernClaude.addDir, true);
+assert.equal(modernClaude.effort, false);
+const effortClaude = parseProviderHelp("claude", {
+  mainHelp: "  --effort <level>                      Effort level for the current session\n                                        (low, medium, high, xhigh, max)",
+});
+assert.equal(effortClaude.effort, true);
 const oldClaude = parseProviderHelp("claude", { mainHelp: "-p, --print --output-format --model --resume --mcp-config" });
 assert.equal(oldClaude.fallbackModel, false);
+assert.equal(oldClaude.effort, false);
 assert.equal(oldClaude.strictMcpConfig, false);
 
 const modernAntigravity = parseProviderHelp("antigravity", {

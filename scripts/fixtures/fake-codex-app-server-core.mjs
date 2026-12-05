@@ -70,7 +70,9 @@ export function runFakeCodex({ runTurn, version = "fake-codex 1.0.0", threadIdFo
       const threadId = method === "thread/resume" ? params.threadId : threadIdFor(params);
       threads.set(threadId, { model: params.model || "default", params });
       const thread = { id: threadId, cwd: params.cwd || null, turns: [] };
-      write({ id, result: { thread, model: params.model || "default", modelProvider: "fake", cwd: params.cwd || "/", approvalPolicy: params.approvalPolicy || "never", approvalsReviewer: "user", sandbox: { type: "readOnly" } } });
+      // Like Codex: the effort comes from a config override, else the delegated config.toml (FAKE_CODEX_DEFAULT_EFFORT).
+      const reasoningEffort = params.config?.model_reasoning_effort || process.env.FAKE_CODEX_DEFAULT_EFFORT || "medium";
+      write({ id, result: { thread, model: params.model || "default", reasoningEffort, modelProvider: "fake", cwd: params.cwd || "/", approvalPolicy: params.approvalPolicy || "never", approvalsReviewer: "user", sandbox: { type: "readOnly" } } });
       emit("thread/started", { thread });
       // Like Codex, a resumed thread replays its cumulative token usage under the previous turn.
       const replayTotal = Number(process.env.FAKE_CODEX_RESUME_TOTAL_TOKENS || 0);

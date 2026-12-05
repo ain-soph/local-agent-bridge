@@ -9,7 +9,7 @@ if (args.includes("--version")) {
 }
 if (args.includes("--help")) {
   const strict = process.env.FAKE_CLAUDE_NO_STRICT === "1" ? "" : " --strict-mcp-config";
-  process.stdout.write(`-p, --print --output-format --model --fallback-model --resume${strict} --mcp-config --verbose --allowedTools --permission-mode --dangerously-skip-permissions --add-dir\n`);
+  process.stdout.write(`-p, --print --output-format --model --fallback-model --resume${strict} --mcp-config --verbose --allowedTools --permission-mode --dangerously-skip-permissions --add-dir --effort\n`);
   process.exit(0);
 }
 const configIndex = args.indexOf("--mcp-config");
@@ -59,7 +59,7 @@ if (delayMs > 0) {
 
 const result = process.env.FAKE_CLAUDE_HANDOFF === "1"
   ? 'Completed the delegated task.\nHANDOFF: {"outcome":"completed","summary":"Implemented and verified the delegated task.","artifacts":["src/example.mjs"],"verification":["npm test: passed"],"remaining":[],"nextAction":"chair_verify"}\nSTATUS: AGREED'
-  : JSON.stringify({ args, mcpConfig });
+  : JSON.stringify({ args, mcpConfig, ...(process.env.CLAUDE_CODE_EFFORT_LEVEL ? { effortEnv: process.env.CLAUDE_CODE_EFFORT_LEVEL } : {}) });
 
 process.stdout.write(`${JSON.stringify({
   type: "result",

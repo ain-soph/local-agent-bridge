@@ -166,6 +166,8 @@ async function runCodexAttempt({
 
   const wallStartedAt = Date.now();
   let sessionId = threadId || null;
+  let sessionModel = null;
+  let sessionReasoningEffort = null;
   let turnId = null;
   let turnStart = null;
   let finalMessage = "";
@@ -414,9 +416,13 @@ async function runCodexAttempt({
       : await server.request("thread/start", threadParams);
     sessionId = opened.thread?.id || threadId;
     if (!sessionId) throw new Error("Codex app-server returned no thread id.");
+    // The model and reasoning effort Codex resolved for this session (config.toml plus overrides).
+    sessionModel = opened.model || null;
+    sessionReasoningEffort = opened.reasoningEffort || null;
+    logLine(`Codex thread ${sessionId} ${threadId ? "resumed" : "started"}: model ${sessionModel || "unknown"}, reasoning effort ${sessionReasoningEffort || "unknown"}${config?.model_reasoning_effort ? ` (requested ${config.model_reasoning_effort})` : ""}.`);
     lastActivityAt = Date.now();
     if (firstEventMs === null) firstEventMs = lastActivityAt - wallStartedAt;
-    onProgress("Codex session started.");
+    onProgress(`Codex session started (model ${sessionModel || "unknown"}, reasoning effort ${sessionReasoningEffort || "unknown"}).`);
     if (stopping) throw new Error("stopped");
     turnStart = server.request("turn/start", {
       threadId: sessionId,
@@ -451,6 +457,8 @@ async function runCodexAttempt({
       },
       verificationResults,
       reviewPublished,
+      sessionModel,
+      reasoningEffort: sessionReasoningEffort,
       usage: {
         costUsd: 0,
         tokens: turnUsage.totalTokens,

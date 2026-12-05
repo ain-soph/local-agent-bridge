@@ -630,6 +630,7 @@ for (const property of [
   "maxTurns",
   "models",
   "modelFallbacks",
+  "reasoningEffort",
   "allowClaudeFable",
   "providerRecovery",
   "providerFailover",

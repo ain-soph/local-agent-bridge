@@ -3,6 +3,20 @@ import { homedir } from "node:os";
 import { normalizeVerificationAllowlist } from "./verification-allowlist.mjs";
 import { resolveContainedWritableRoots } from "./writable-roots.mjs";
 
+// Per-collaboration reasoning effort overrides (start_collaboration reasoningEffort).
+// Codex: model_reasoning_effort, sent as a thread config override on every attempt.
+// Claude Code: --effort.
+export const CODEX_REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
+export const CLAUDE_REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
+
+function checkedEffort(provider, effort, allowed) {
+  if (effort === undefined || effort === null || effort === "") return null;
+  if (!allowed.includes(effort)) {
+    throw new Error(`${provider} reasoning effort must be one of ${allowed.join(", ")}; got ${JSON.stringify(effort)}.`);
+  }
+  return effort;
+}
+
 function workWritableRoots(provider, cwd, mode, writableRoots) {
   return mode === "work" && writableRoots.length
     ? resolveContainedWritableRoots(cwd, writableRoots, { label: `${provider} writable root` })
@@ -18,6 +32,7 @@ export function claudeToolRequest({
   model = null,
   fallbackModels,
   allowFable = false,
+  reasoningEffort = null,
   timeoutSeconds = 7200,
   verificationCommands = [],
   workCommands = [],
@@ -40,6 +55,8 @@ export function claudeToolRequest({
   if (model) arguments_.model = model;
   if (fallbackModels !== undefined) arguments_.fallbackModels = fallbackModels;
   if (allowFable) arguments_.allowFable = true;
+  const claudeEffort = checkedEffort("Claude", reasoningEffort, CLAUDE_REASONING_EFFORTS);
+  if (claudeEffort) arguments_.effort = claudeEffort;
   if (sessionId) {
     arguments_.sessionId = sessionId;
     return { name: "continue_claude", arguments: arguments_ };
@@ -55,6 +72,7 @@ export function codexToolRequest({
   browser = false,
   model = null,
   fallbackModels,
+  reasoningEffort = null,
   workProfile = "exact",
   permissionProfile = "standard",
   verificationCommands = [],
@@ -98,6 +116,8 @@ export function codexToolRequest({
   if (verificationCommands.length) arguments_.verificationCommands = verificationCommands;
   if (timeoutSeconds !== undefined) arguments_.timeoutSeconds = timeoutSeconds;
   arguments_.config = {};
+  const codexEffort = checkedEffort("Codex", reasoningEffort, CODEX_REASONING_EFFORTS);
+  if (codexEffort) arguments_.config.model_reasoning_effort = codexEffort;
   if (mode === "work" && !yolo) {
     arguments_.config["sandbox_workspace_write.network_access"] = workProfile === "deliver";
     if (containedWritableRoots.length) {

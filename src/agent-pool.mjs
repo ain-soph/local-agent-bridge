@@ -135,6 +135,7 @@ export function createAgentPool({
   workspace = root,
   models = {},
   modelFallbacks = {},
+  reasoningEffort = {},
   allowClaudeFable = false,
   verificationCommands = [],
   reusableVerificationCommands = [],
@@ -576,6 +577,7 @@ export function createAgentPool({
           model: models.claude,
           fallbackModels: modelFallbacks.claude,
           allowFable: allowClaudeFable,
+          reasoningEffort: reasoningEffort?.claude,
           verificationCommands: runnableVerificationCommands,
           workCommands,
           workProfile: effectiveWorkProfile,
@@ -595,6 +597,7 @@ export function createAgentPool({
           browser,
           model: models.codex,
           fallbackModels: modelFallbacks.codex,
+          reasoningEffort: reasoningEffort?.codex,
           workProfile: effectiveWorkProfile,
           permissionProfile: effectivePermissionProfile,
           verificationCommands: permissionDecision.verificationCommands,
@@ -750,6 +753,12 @@ export function createAgentPool({
             attemptedModels: routing.attemptedModels || routing.modelsUsed || [],
             fallbackModels: routing.modelFallbacks || routing.fallbackModels || modelFallbacks[agent] || [],
             fallbackManagedBy: routing.fallbackManagedBy ?? null,
+            // requested: the collaboration's reasoningEffort override (null = configured default);
+            // effective: what the adapter applied: Codex reports the thread's effort, Claude the --effort it passed.
+            reasoningEffort: {
+              requested: reasoningEffort?.[agent] ?? null,
+              effective: routing.reasoningEffort ?? null,
+            },
           } : null,
           writerAuthority: writerContext?.authority || null,
           writerBinding: activeGithubBuilder ? {

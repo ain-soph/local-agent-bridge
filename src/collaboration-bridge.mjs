@@ -24,6 +24,7 @@ import {
 import { reapProcessTree, requestCooperativeStop } from "./process-reaper.mjs";
 import { requestSteer } from "./collaboration-steer.mjs";
 import { DEFAULT_AGENTS, KNOWN_AGENTS, validateAgents, WRITER_AGENTS } from "./talk-protocol.mjs";
+import { CLAUDE_REASONING_EFFORTS, CODEX_REASONING_EFFORTS } from "./tool-requests.mjs";
 import { createWorktree, isSafeWorkerPid, preflight, selectRoles } from "./operations.mjs";
 import { adoptExistingWriterCheckout, cleanupWriterCheckout, isLinkedGitCheckout, prepareWriterCheckout, recoverWriterCheckout } from "./writer-checkout.mjs";
 import { createDecisionReceipt, DECISION_CATEGORIES } from "./decision-policy.mjs";
@@ -371,6 +372,7 @@ function compactStatusView(view) {
     taskBase: _taskBase,
     models: _models,
     modelFallbacks: _modelFallbacks,
+    reasoningEffort: _reasoningEffort,
     providerConcurrency: _providerConcurrency,
     requestedVerificationCommands: _requestedVerificationCommands,
     verificationCommands: _verificationCommands,
@@ -576,6 +578,12 @@ const modelFallbacksSchema = z.object({
   docker: z.array(z.string().trim().min(1)).max(5).optional(),
 }).strict().optional().describe(
   "Ordered provider models to try after an overload response. Claude uses its native fallback flag; Codex and Antigravity retry through the bridge. A later provider-recovery attempt starts again from the preferred configured model. Omit to use the machine-local config; pass a provider's [] to disable it for this collaboration.",
+);
+const reasoningEffortSchema = z.object({
+  codex: z.enum(CODEX_REASONING_EFFORTS).optional(),
+  claude: z.enum(CLAUDE_REASONING_EFFORTS).optional(),
+}).strict().optional().describe(
+  "Optional per-collaboration reasoning effort. codex sets model_reasoning_effort for every Codex turn of this collaboration, including modelFallbacks attempts; claude passes --effort to delegated Claude Code. Omit a provider to keep its configured default (BRIDGE_CODEX_REASONING_EFFORT, CLAUDE_CODE_EFFORT_LEVEL). Antigravity effort is part of its model route (models.antigravity, e.g. a -xhigh suffix). Stored with the collaboration; continue_collaboration keeps it unless it passes a new value.",
 );
 const allowClaudeFableSchema = z.boolean().default(false).describe(
   "Explicit Fable authorization for this phase. Set true only when the user's current request asks for Fable by name; saved settings and earlier phases do not count.",
@@ -828,6 +836,7 @@ server.registerTool(
       turnTimeoutSeconds: z.number().int().min(30).max(14400).default(600).describe("Wall-clock limit for one provider turn, per permitted model attempt (an ordered fallback chain gets this limit multiplied by its attempts). Progress does not extend it, and silence within it never fails the turn. Set it to cover the longest expected step, such as a GPU queue wait plus the work (up to 4 hours). At the limit the provider is stopped and the turn fails with a definite timeout error, not an indeterminate state."),
       models: modelsSchema,
       modelFallbacks: modelFallbacksSchema,
+      reasoningEffort: reasoningEffortSchema,
       allowClaudeFable: allowClaudeFableSchema,
       providerConcurrency: providerConcurrencySchema,
       verificationRole: verificationRoleSchema,
@@ -961,6 +970,7 @@ server.registerTool(
       chair: native.chair,
       models: input.models,
       modelFallbacks: input.modelFallbacks,
+      reasoningEffort: input.reasoningEffort,
       allowClaudeFable: input.allowClaudeFable,
       handoffPath: input.handoffPath,
       githubReview: input.githubReview,
@@ -981,6 +991,7 @@ server.registerTool(
       chair: native.chair,
       models: input.models,
       modelFallbacks: input.modelFallbacks,
+      reasoningEffort: input.reasoningEffort,
       allowClaudeFable: input.allowClaudeFable,
       handoffPath: input.handoffPath,
     });
@@ -1340,6 +1351,7 @@ server.registerTool(
         browser: input.browser,
         models: input.models || {},
         modelFallbacks: input.modelFallbacks || {},
+        reasoningEffort: input.reasoningEffort || {},
         allowClaudeFable: input.allowClaudeFable === true,
         providerConcurrency: await loadProviderConcurrency({ overrides: input.providerConcurrency || {} }),
         verificationRole: selectedVerificationRole,
@@ -2591,6 +2603,7 @@ server.registerTool(
       additionalTurns: z.number().int().min(1).max(20).default(6),
       models: modelsSchema,
       modelFallbacks: modelFallbacksSchema,
+      reasoningEffort: reasoningEffortSchema,
       allowClaudeFable: allowClaudeFableSchema.optional(),
       providerConcurrency: providerConcurrencySchema,
       verificationRole: verificationRoleSchema,
@@ -2617,6 +2630,7 @@ server.registerTool(
     additionalTurns,
     models,
     modelFallbacks,
+    reasoningEffort,
     allowClaudeFable,
     providerConcurrency,
     verificationRole,
@@ -2854,6 +2868,9 @@ server.registerTool(
         modelFallbacks: modelFallbacks
           ? { ...(previous.modelFallbacks || {}), ...modelFallbacks }
           : previous.modelFallbacks || {},
+        reasoningEffort: reasoningEffort
+          ? { ...(previous.reasoningEffort || {}), ...reasoningEffort }
+          : previous.reasoningEffort || {},
         allowClaudeFable: allowClaudeFable === true,
         providerConcurrency: resolvedProviderConcurrency,
         verificationRole: selectedVerificationRole,

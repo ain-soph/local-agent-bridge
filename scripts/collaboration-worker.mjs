@@ -426,6 +426,7 @@ try {
     workspace: state.workspace,
     models: state.models,
     modelFallbacks: state.modelFallbacks || {},
+    reasoningEffort: state.reasoningEffort || {},
     allowClaudeFable: state.allowClaudeFable === true,
     verificationCommands: state.verificationCommands || [],
     reusableVerificationCommands: (state.verificationReceipts || []).map((receipt) => receipt.command).filter(Boolean),
