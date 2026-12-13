@@ -41,6 +41,33 @@ assert.equal(claudeWindows.fiveHour.remainingPercent, 51);
 assert.equal(claudeWindows.week.remainingPercent, 46);
 assert.equal(claudeWindows.fiveHour.resetsAt, null);
 
+// Claude Code 2.1.346 (2026-12): extra "day N of 7" field before "resets", no session line while no
+// 5-hour window is open, and a per-model weekly line that must not be taken for the all-models one.
+const currentClaudeUsage = [
+  "You are currently using your subscription to power your Claude Code usage",
+  "",
+  "Current week (all models): 11% used · day 1 of 7 · resets Dec 19 at 2pm (America/Los_Angeles)",
+  "Current week (Fable): 0% used · resets Dec 19 at 2pm (America/Los_Angeles)",
+  "",
+  "What's contributing to your usage?",
+  "Approximate · sessions on this machine only · shares overlap",
+  "",
+  "Last 24h · 4533 requests · 4 sessions",
+  "  70%  Review sessions active over many hours · whole sessions with requests in 8 or more separate hours",
+].join("\n");
+const currentClaude = parseClaudeUsage(currentClaudeUsage);
+assert.equal(currentClaude.fiveHour, null);
+assert.equal(currentClaude.week.remainingPercent, 89);
+assert.equal(currentClaude.week.windowMinutes, 10_080);
+assert.equal(currentClaude.week.resetsText, "Dec 19 at 2pm (America/Los_Angeles)");
+assert.equal(claudeWindows.fiveHour.resetsText, "Jul 24 at 2:20pm (America/New_York)");
+const sessionWithExtras = parseClaudeUsage("Current session: 7% used · 2h 10m left · resets 9pm (UTC)\nCurrent week (all models): 100% used · day 7 of 7");
+assert.equal(sessionWithExtras.fiveHour.remainingPercent, 93);
+assert.equal(sessionWithExtras.fiveHour.resetsText, "9pm (UTC)");
+assert.equal(sessionWithExtras.week.remainingPercent, 0);
+assert.equal(sessionWithExtras.week.resetsText, null);
+assert.deepEqual(parseClaudeUsage("Current week (Fable): 0% used · resets Dec 19 at 2pm (UTC)"), { fiveHour: null, week: null });
+
 const executableRoot = await mkdtemp(join(tmpdir(), "bridge-provider-quota-"));
 try {
   const claudeStub = join(executableRoot, "claude-stub");
@@ -53,6 +80,13 @@ console.log(JSON.stringify({ type: "result", num_turns: 0, result: "Current sess
   const spawnedClaude = await collectClaudeQuota({ command: claudeStub, now: 2_000 });
   assert.equal(spawnedClaude.windows.fiveHour.remainingPercent, 51);
   assert.equal(spawnedClaude.windows.week.remainingPercent, 46);
+  await writeFile(claudeStub, `#!/usr/bin/env node
+console.log(JSON.stringify({ type: "result", subtype: "success", num_turns: 0, result: ${JSON.stringify(currentClaudeUsage)} }));
+`);
+  const spawnedCurrent = await collectClaudeQuota({ command: claudeStub, now: 2_200 });
+  assert.equal(spawnedCurrent.status, "available");
+  assert.equal(spawnedCurrent.windows.fiveHour, null);
+  assert.equal(spawnedCurrent.windows.week.remainingPercent, 89);
   await writeFile(claudeStub, `#!/usr/bin/env node
 console.log(JSON.stringify({ type: "result", num_turns: 1, result: "This was not a built-in usage response." }));
 `);

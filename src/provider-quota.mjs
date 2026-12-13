@@ -179,16 +179,26 @@ export function parseCodexRateLimits(result, now = Date.now()) {
   };
 }
 
+// Claude Code's /usage lines are "<label>: <field> · <field> · ...". Up to 2.1.2xx a line was
+// "Current week (all models): 54% used · resets Jul 27 at 1am (America/New_York)"; by 2.1.346
+// (2026-12) extra fields sit between them, e.g. "11% used · day 1 of 7 · resets Dec 19 at 2pm
+// (America/Los_Angeles)", and the session line is absent while no 5-hour window is open. Fields are
+// matched one by one so further additions do not hide the window. Per-model weekly lines such as
+// "Current week (Fable)" do not gate Bridge's turns and are ignored.
 export function parseClaudeUsage(resultText) {
-  const text = String(resultText || "");
-  const parseLine = (pattern, windowMinutes) => {
-    const match = text.match(pattern);
-    if (!match) return null;
-    return quotaWindow({ usedPercent: match[1], windowMinutes, resetsText: match[2]?.trim() || null });
+  const lines = String(resultText || "").split(/\r?\n/).map((line) => line.trim());
+  const parseLine = (label, windowMinutes) => {
+    const line = lines.find((value) => label.test(value));
+    if (!line) return null;
+    const fields = line.slice(line.indexOf(":") + 1).split("·").map((field) => field.trim());
+    const used = fields.map((field) => field.match(/^(\d+(?:\.\d+)?)\s*%\s*used$/i)).find(Boolean);
+    if (!used) return null;
+    const resets = fields.map((field) => field.match(/^resets\s+(.+)$/i)).find(Boolean);
+    return quotaWindow({ usedPercent: used[1], windowMinutes, resetsText: resets?.[1].trim() || null });
   };
   return {
-    fiveHour: parseLine(/Current session:\s*(\d+)% used\s*·\s*resets\s+([^\n]+)/i, 300),
-    week: parseLine(/Current week \(all models\):\s*(\d+)% used\s*·\s*resets\s+([^\n]+)/i, 10_080),
+    fiveHour: parseLine(/^Current session\s*:/i, 300),
+    week: parseLine(/^Current week \(all models\)\s*:/i, 10_080),
   };
 }
 
