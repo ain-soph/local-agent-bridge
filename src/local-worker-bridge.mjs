@@ -36,6 +36,8 @@ const WORKSPACE_ROOT = realpathSync(process.env.BRIDGE_WORKSPACE_ROOT || process
 const STOP_GRACE_MS = Number(process.env.LOCAL_WORKER_BRIDGE_STOP_GRACE_MS) > 0
   ? Number(process.env.LOCAL_WORKER_BRIDGE_STOP_GRACE_MS)
   : 30_000;
+// After run exits, how long its stdout may still drain before the turn ends anyway (a stray descendant holding the pipe).
+const EXIT_DRAIN_MS = Number(process.env.LOCAL_WORKER_BRIDGE_EXIT_DRAIN_MS) > 0 ? Number(process.env.LOCAL_WORKER_BRIDGE_EXIT_DRAIN_MS) : 2000;
 
 function git(cwd, args) {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 10_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
@@ -139,6 +141,16 @@ async function runLocalWorker(input, extra) {
     [code, signal] = await new Promise((resolveExit) => {
       child.on("error", (error) => { stderrTail += `\n${error.message}`; resolveExit([127, null]); });
       child.on("close", (exitCode, exitSignal) => resolveExit([exitCode, exitSignal]));
+      // run's own exit ends the turn: a stray descendant that inherited stdout (e.g. a sleeping heartbeat loop) must not
+      // hold the turn until it ends. stdout is drained for a short grace after exit (the JSON summary is printed last).
+      child.on("exit", (exitCode, exitSignal) => {
+        const timer = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          resolveExit([exitCode, exitSignal]);
+        }, EXIT_DRAIN_MS);
+        timer.unref?.();
+      });
     });
   } finally {
     clearTimeout(deadline);

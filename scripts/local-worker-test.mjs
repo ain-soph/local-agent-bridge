@@ -210,6 +210,13 @@ if (mode === "usage") { process.stderr.write("local-worker: unknown model 'x'\\n
 if (mode === "setup") out({ ...base, status: "model-error", exit_code: 3 }, 3);
 if (mode === "harness") out({ ...base, status: "harness-error", exit_code: 1 }, 1);
 if (mode === "hang") setTimeout(() => {}, 600000);
+if (mode === "orphan") {
+  // a descendant that inherited stdout and outlives run (like a sleeping heartbeat loop) must not hold the turn
+  const child = require("node:child_process").spawn("sleep", ["600"], { stdio: ["ignore", "inherit", "inherit"], detached: true });
+  fs.writeFileSync(${JSON.stringify(join(root, "orphan.pid"))}, String(child.pid));
+  child.unref();
+  out({ ...base, status: "done", final_message: "Nothing to change.\\nSTATUS: AGREED" }, 0);
+}
 `);
   await chmod(fakeRun, 0o755);
   const statusFile = join(root, "status.txt");
@@ -238,7 +245,7 @@ if (mode === "hang") setTimeout(() => {}, 600000);
       prompt: `Do the checklist. SCENARIO=${scenario}`, cwd: repo, mode: "work", timeoutSeconds: 600, ...extra,
     } }, undefined, { timeout: 60_000 });
     const ok = await ask("ok", { model: "qwen4-35b-a3b-uncensored" });
-    assert.equal(ok.isError, false);
+    assert.equal(ok.isError, false, ok.content?.[0]?.text);
     const sent = JSON.parse(await readFile(argsLog, "utf8"));
     assert.deepEqual(sent.args.slice(0, 8), ["--cwd", repo, "--model", "qwen4-35b-a3b-uncensored", "--harness", "claude", "--timeout", "540s"]);
     assert.ok(!sent.args.includes("--wait-max") && !sent.args.includes("--read-only"));
@@ -264,6 +271,12 @@ if (mode === "hang") setTimeout(() => {}, 600000);
       assert.equal(result.structuredContent.failureClass, failureClass, scenario);
       assert.equal(classifyProviderFailure(result.content[0].text), failureClass, scenario);
     }
+    const orphanStart = Date.now();
+    const orphan = await ask("orphan");
+    const orphanPid = Number(await readFile(join(root, "orphan.pid"), "utf8"));
+    try { process.kill(orphanPid, "SIGTERM"); } catch {}
+    assert.equal(orphan.isError, false, orphan.content?.[0]?.text);
+    assert.ok(Date.now() - orphanStart < 15_000, `orphan holding stdout delayed the turn ${Date.now() - orphanStart} ms`);
     const hang = await ask("hang", { timeoutSeconds: 30 });
     assert.equal(hang.isError, true);
     assert.match(hang.content[0].text, /timed out after the 30 s turn limit/);
