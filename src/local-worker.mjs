@@ -94,6 +94,9 @@ export function localWorkerArgs({
   ];
   if (plan.waitSeconds > 0) args.push("--wait-max", String(plan.waitSeconds));
   if (readOnly) args.push("--read-only");
+  // Bridge turns: only the resident model (a non-resident one would take its whole llama-swap reservation, beyond the
+  // shared headroom; llm-collab refuses it up front too), and the run stops by itself if this adapter dies.
+  args.push("--resident-only", "--exit-with-parent");
   if (label) args.push("--label", String(label).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 40));
   args.push("--task-file", taskFile);
   return args;
@@ -297,11 +300,12 @@ export function localWorkerTurnMessage({ summary, mode, git = {}, verificationRe
 export function localWorkerContract({ mode }) {
   const access = mode === "work"
     ? "You are the designated writer for this bounded task. Edit files only in this checkout, run the commands the task lists, and when the checklist is done commit your changes with git (git add, git commit) unless the task says not to commit. Never push."
-    : "This is a read-only turn: do not edit, create or delete files (writes to this directory are blocked). Report findings only.";
+    : "This is a read-only turn: do not edit, create or delete files (writes to this directory are blocked), and run no GPU jobs (gpu-share is refused). Report findings only.";
   return [
     "",
     "Local worker contract (llm-collab provider \"local\", L1 executor):",
     `- ${access}`,
+    "- This contract and your sandbox take precedence over the shared policy lines in the task above: its Permissions line (full control, no sandbox, benchmarks), GPU line (gpu-lock) and Waiting line (gpu-lock queues, background jobs) are for the other providers, not for you.",
     "- Follow the checklist and the test manifest exactly as given: do not design experiments, choose, add or skip tests, change thresholds, or draw conclusions; report raw results (commands, exit codes, test summaries).",
     "- GPU: never call gpu-lock or llama-swap, never load models yourself, never time or benchmark anything. A small GPU job the task lists runs as `gpu-share MB -- COMMAND` (MB = the job's peak GPU memory as the task declares it). If gpu-share exits 4 (does not fit beside the resident model), 2 (not allowed here: exclusive, benchmarks, deployment, llama-swap) or 75 (GPU busy or yielded), stop at once and end with STATUS: NEEDS_USER: the task then goes to Claude Sonnet.",
     "- Do not write HANDOFF, DECISION or VOTE lines; the bridge writes the handoff from observed evidence.",

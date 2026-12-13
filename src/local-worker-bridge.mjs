@@ -31,13 +31,42 @@ import {
 } from "./local-worker.mjs";
 
 const WORKSPACE_ROOT = realpathSync(process.env.BRIDGE_WORKSPACE_ROOT || process.env.BRIDGE_ROOT || process.cwd());
-// How long the run may take to stop after SIGTERM (its trap stops the harness group: TERM, 10 s,
-// KILL; then releases the GPU share and writes the summary) before the bridge kills the group.
+// How long the run may take to stop after SIGTERM before the bridge kills its process group and releases its
+// gpu-lock share itself. run's trap stops the harness group (TERM, up to 3 s, KILL), the gpu-share broker and the
+// proxies, unloads a model it loaded (curl -m 60; never with --resident-only, which the bridge always passes), releases
+// the share and writes the summary: seconds normally, 90 s covers the worst case.
 const STOP_GRACE_MS = Number(process.env.LOCAL_WORKER_BRIDGE_STOP_GRACE_MS) > 0
   ? Number(process.env.LOCAL_WORKER_BRIDGE_STOP_GRACE_MS)
-  : 30_000;
+  : 90_000;
 // After run exits, how long its stdout may still drain before the turn ends anyway (a stray descendant holding the pipe).
 const EXIT_DRAIN_MS = Number(process.env.LOCAL_WORKER_BRIDGE_EXIT_DRAIN_MS) > 0 ? Number(process.env.LOCAL_WORKER_BRIDGE_EXIT_DRAIN_MS) : 2000;
+
+// Runs in flight. When the adapter itself is told to stop (SIGTERM / SIGINT / SIGHUP, or its stdin closes: the MCP
+// client's close() ends stdin, then SIGTERM after 2 s, SIGKILL after 4 s), every run is stopped first and the adapter
+// waits for it to exit, so no harness keeps writing a checkout that a standby writer may take over and no gpu-lock
+// share is left behind. run also gets --exit-with-parent: if the adapter is killed outright, run stops on its own
+// within ~2 s, and it ignores SIGPIPE, so the closed pipes cannot kill it before it has released its share.
+const activeRuns = new Set();
+let shuttingDown = false;
+async function shutdown(reason) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const runs = [...activeRuns];
+  for (const run of runs) run.stop(reason);
+  if (runs.length) {
+    const limit = new Promise((resolveLimit) => setTimeout(resolveLimit, STOP_GRACE_MS + 5_000));
+    await Promise.race([Promise.allSettled(runs.map((run) => run.exited)), limit]);
+  }
+  process.exit(0);
+}
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => { shutdown(signal); });
+// A response written after the client went away must not crash the adapter while it waits for a run.
+process.stdout.on("error", () => {});
+
+function releaseShare(pid, environment = process.env) {
+  // run's lock name is local_worker_<its pid> (local-worker/run); releasing a share that is not held is a no-op
+  spawnSync(localWorkerGpuLockPath(environment), ["release", `local_worker_${pid}`], { stdio: "ignore", timeout: 15_000, env: environment });
+}
 
 function git(cwd, args) {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 10_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
@@ -112,11 +141,25 @@ async function runLocalWorker(input, extra) {
   let timedOut = false;
   let cancelled = false;
   let killTimer = null;
+  let exitedAlready = false;
+  let termSent = false;
   const stop = () => {
+    if (exitedAlready || termSent) return;
+    // once: run's cleanup must not be interrupted by a second signal (cancel, then the adapter's own shutdown)
+    termSent = true;
     try { process.kill(child.pid, "SIGTERM"); } catch {}
-    killTimer ??= setTimeout(() => { try { process.kill(-child.pid, "SIGKILL"); } catch {} }, STOP_GRACE_MS);
-    killTimer.unref?.();
+    // not unref'd: the adapter stays up until the run has gone (or this fallback has killed it)
+    killTimer ??= setTimeout(() => {
+      try { process.kill(-child.pid, "SIGKILL"); } catch {}
+      if (child.pid) releaseShare(child.pid);
+    }, STOP_GRACE_MS);
   };
+  let markExited;
+  const entry = { stop: (reason) => { cancelled = true; stderrTail += `\nlocal-worker-bridge: stopping the run (${reason})`; stop(); }, exited: new Promise((resolveExited) => { markExited = resolveExited; }) };
+  child.on("exit", () => { exitedAlready = true; markExited(); });
+  child.on("error", () => { exitedAlready = true; markExited(); });
+  activeRuns.add(entry);
+  if (shuttingDown) entry.stop("the adapter is shutting down");
   child.stdout.on("data", (chunk) => { stdout += chunk; if (stdout.length > 4_194_304) stdout = stdout.slice(-4_194_304); });
   child.stderr.on("data", (chunk) => {
     const text = String(chunk);
@@ -153,6 +196,7 @@ async function runLocalWorker(input, extra) {
       });
     });
   } finally {
+    activeRuns.delete(entry);
     clearTimeout(deadline);
     clearInterval(heartbeat);
     if (killTimer) clearTimeout(killTimer);
@@ -261,4 +305,6 @@ server.registerTool(
 
 if (process.env.LOCAL_WORKER_BRIDGE_NO_SERVE !== "1") {
   await server.connect(new StdioServerTransport());
+  process.stdin.on("end", () => { shutdown("stdin closed"); });
+  process.stdin.on("close", () => { shutdown("stdin closed"); });
 }

@@ -45,7 +45,7 @@ assert.deepEqual(planLocalWorkerTurn({ turnTimeoutSeconds: 7200 }), { turnTimeou
 const plan = planLocalWorkerTurn({ turnTimeoutSeconds: 7200 });
 assert.deepEqual(
   localWorkerArgs({ cwd: "/w", model: "qwen4-35b-a3b", plan, taskFile: "/t/task.md", label: "bridge work", readOnly: true }),
-  ["--cwd", "/w", "--model", "qwen4-35b-a3b", "--harness", "claude", "--timeout", "3600s", "--wait-max", "3540", "--read-only", "--label", "bridge_work", "--task-file", "/t/task.md"],
+  ["--cwd", "/w", "--model", "qwen4-35b-a3b", "--harness", "claude", "--timeout", "3600s", "--wait-max", "3540", "--read-only", "--resident-only", "--exit-with-parent", "--label", "bridge_work", "--task-file", "/t/task.md"],
 );
 assert.throws(() => localWorkerArgs({ cwd: "/w", model: "a b", plan, taskFile: "/t" }), /Invalid local worker model id/);
 assert.deepEqual(localWorkerToolRequest({ prompt: "p", cwd: "/w", mode: "work", model: "m", timeoutSeconds: 900, verificationCommands: ["npm test"] }),
@@ -101,6 +101,9 @@ assert.doesNotMatch(localWorkerTurnMessage({ summary, mode: "review", git: {} })
 assert.match(localWorkerContract({ mode: "work" }), /gpu-share MB -- COMMAND/);
 assert.match(localWorkerContract({ mode: "work" }), /Claude Sonnet/);
 assert.match(localWorkerContract({ mode: "review" }), /read-only turn/);
+assert.match(localWorkerContract({ mode: "review" }), /run no GPU jobs \(gpu-share is refused\)/);
+// the shared llm-collab policy (Permissions: full control, no sandbox, benchmarks; GPU: gpu-lock) is not for the worker
+assert.match(localWorkerContract({ mode: "work" }), /take precedence over the shared policy lines in the task above: its Permissions line .* GPU line .* Waiting line .* are for the other providers, not for you/);
 
 // ---- gpu-share outcomes: does-not-fit / refused / busy / yielded fail the turn unless the worker still finished
 const record = (outcome, exit) => ({ mb: 30000, argv: ["python3", "x.py"], outcome, exit, message: `m ${outcome}` });
@@ -210,6 +213,26 @@ if (mode === "usage") { process.stderr.write("local-worker: unknown model 'x'\\n
 if (mode === "setup") out({ ...base, status: "model-error", exit_code: 3 }, 3);
 if (mode === "harness") out({ ...base, status: "harness-error", exit_code: 1 }, 1);
 if (mode === "hang") setTimeout(() => {}, 600000);
+// a run that needs time to stop (its cleanup releases the GPU share and logs to stderr, like local-worker/run)
+if (["slowstop", "slowstop3", "stubborn"].includes(mode)) {
+  const name = (task.match(/MARK=(\\w+)/) || [])[1] || mode;
+  const mark = (line) => fs.appendFileSync(${JSON.stringify(root)} + "/" + name + ".log", line + "\\n");
+  fs.writeFileSync(${JSON.stringify(root)} + "/" + name + ".pid", String(process.pid));
+  process.stderr.on("error", () => {});
+  process.on("SIGTERM", () => {
+    mark("term");
+    if (mode === "stubborn") return;
+    setTimeout(() => {
+      process.stderr.write("[local-worker 12:00:01] released the share\\n", (error) => {
+        mark(error ? "stderr-error" : "stderr-ok");
+        mark("released");
+        process.exit(143);
+      });
+    }, mode === "slowstop3" ? 3000 : 1500);
+  });
+  mark("started");
+  setInterval(() => {}, 1000);
+}
 if (mode === "orphan") {
   // a descendant that inherited stdout and outlives run (like a sleeping heartbeat loop) must not hold the turn
   const child = require("node:child_process").spawn("sleep", ["600"], { stdio: ["ignore", "inherit", "inherit"], detached: true });
@@ -221,7 +244,7 @@ if (mode === "orphan") {
   await chmod(fakeRun, 0o755);
   const statusFile = join(root, "status.txt");
   const fakeLock = join(root, "gpu-lock");
-  await writeFile(fakeLock, `#!/bin/sh\n[ "$1" = status ] && cat ${JSON.stringify(statusFile)}\n`);
+  await writeFile(fakeLock, `#!/bin/sh\n[ "$1" = status ] && cat ${JSON.stringify(statusFile)}\n[ "$1" = release ] && echo "$2" >> ${JSON.stringify(join(root, "releases.txt"))}\nexit 0\n`);
   await chmod(fakeLock, 0o755);
   await writeFile(statusFile, free);
   const transport = new StdioClientTransport({
@@ -249,6 +272,7 @@ if (mode === "orphan") {
     const sent = JSON.parse(await readFile(argsLog, "utf8"));
     assert.deepEqual(sent.args.slice(0, 8), ["--cwd", repo, "--model", "qwen4-35b-a3b-uncensored", "--harness", "claude", "--timeout", "540s"]);
     assert.ok(!sent.args.includes("--wait-max") && !sent.args.includes("--read-only"));
+    assert.ok(sent.args.includes("--resident-only") && sent.args.includes("--exit-with-parent"));
     assert.match(sent.task, /Local worker contract/);
     assert.match(ok.content[0].text, /^Added a\.txt\./);
     assert.match(ok.content[0].text, /1 new commit\); changed files: a\.txt/);
@@ -282,6 +306,82 @@ if (mode === "orphan") {
     assert.match(hang.content[0].text, /timed out after the 30 s turn limit/);
   } finally {
     await client.close();
+  }
+
+  // ---- stopping: cancel, client close, SIGTERM to the adapter. The run must get SIGTERM, the adapter must keep its
+  // pipes open until the run has finished its cleanup (released the share, logged), and nothing may be left running.
+  const adapterPath = new URL("../src/local-worker-bridge.mjs", import.meta.url).pathname;
+  const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const waitFor = async (predicate, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await predicate()) return true;
+    return false;
+  };
+  const marks = async (name) => (await readFile(join(root, `${name}.log`), "utf8").catch(() => "")).split("\n").filter(Boolean);
+  const startAdapter = async (graceMs) => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [adapterPath],
+      env: { ...process.env, LOCAL_WORKER_RUN: fakeRun, LOCAL_WORKER_GPU_LOCK: fakeLock, BRIDGE_WORKSPACE_ROOT: root, LOCAL_WORKER_BRIDGE_STOP_GRACE_MS: String(graceMs) },
+      stderr: "pipe",
+    });
+    const stopClient = new Client({ name: "local-worker-stop-test", version: "1.0.0" });
+    await stopClient.connect(transport);
+    return { stopClient, transport };
+  };
+  const startTurn = async (stopClient, scenario, name, signal) => {
+    const pending = stopClient.callTool({ name: "ask_local_worker", arguments: {
+      prompt: `Do the checklist. SCENARIO=${scenario} MARK=${name}`, cwd: repo, mode: "work", timeoutSeconds: 600,
+    } }, undefined, { timeout: 60_000, ...(signal ? { signal } : {}) }).catch((error) => error);
+    const started = await waitFor(async () => (await marks(name)).includes("started"), 10_000);
+    assert.ok(started, `${name}: the run started`);
+    return { pending, pid: Number(await readFile(join(root, `${name}.pid`), "utf8")) };
+  };
+
+  // cancel, then close at once (collaboration-worker: abort the call, then pool.close()); the run's cleanup takes 3 s,
+  // longer than the 2 s the MCP client waits before SIGTERM to the adapter: the adapter keeps waiting
+  {
+    const { stopClient, transport } = await startAdapter(10_000);
+    const adapterPid = transport.pid;
+    const controller = new AbortController();
+    const { pid } = await startTurn(stopClient, "slowstop3", "abortclose", controller.signal);
+    controller.abort(new Error("cancel_collaboration"));
+    await stopClient.close();
+    assert.ok(await waitFor(() => !alive(pid), 10_000), "abort + close: the run exited");
+    assert.deepEqual(await marks("abortclose"), ["started", "term", "stderr-ok", "released"], "abort + close: the run got SIGTERM and finished its cleanup with its stderr still open");
+    assert.ok(await waitFor(() => !alive(adapterPid), 5_000), "abort + close: the adapter exited");
+  }
+  // close() alone (no cancellation first)
+  {
+    const { stopClient, transport } = await startAdapter(10_000);
+    const adapterPid = transport.pid;
+    const { pid, pending } = await startTurn(stopClient, "slowstop", "close", null);
+    await stopClient.close();
+    await pending;
+    assert.ok(await waitFor(() => !alive(pid), 10_000), "close: the run exited");
+    assert.deepEqual(await marks("close"), ["started", "term", "stderr-ok", "released"]);
+    assert.ok(await waitFor(() => !alive(adapterPid), 5_000), "close: the adapter exited");
+  }
+  // SIGTERM to the adapter process (e.g. the broker reaping its worker tree)
+  {
+    const { stopClient, transport } = await startAdapter(10_000);
+    const adapterPid = transport.pid;
+    const { pid } = await startTurn(stopClient, "slowstop", "sigterm", null);
+    process.kill(adapterPid, "SIGTERM");
+    assert.ok(await waitFor(() => !alive(pid), 10_000), "SIGTERM: the run exited");
+    assert.ok(await waitFor(() => !alive(adapterPid), 10_000), "SIGTERM: the adapter exited after the run");
+    assert.deepEqual(await marks("sigterm"), ["started", "term", "stderr-ok", "released"]);
+    await stopClient.close().catch(() => {});
+  }
+  // a run that ignores SIGTERM: after the grace the adapter kills its process group and releases its share itself
+  {
+    const { stopClient } = await startAdapter(500);
+    const controller = new AbortController();
+    const { pid } = await startTurn(stopClient, "stubborn", "stubborn", controller.signal);
+    controller.abort(new Error("cancel_collaboration"));
+    assert.ok(await waitFor(() => !alive(pid), 10_000), "stubborn: killed after the grace");
+    assert.ok(await waitFor(async () => (await readFile(join(root, "releases.txt"), "utf8").catch(() => "")).includes(`local_worker_${pid}`), 5_000), "stubborn: the adapter released local_worker_<pid>");
+    await stopClient.close();
   }
 } finally {
   await rm(root, { recursive: true, force: true });
