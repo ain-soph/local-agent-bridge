@@ -4,8 +4,10 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { GITHUB_LOGIN_PATTERN } from "./github-app-auth.mjs";
 import { negotiateProviderCapabilities } from "./provider-cli-capabilities.mjs";
+import { localWorkerRunPath } from "./local-worker.mjs";
 
-export const PROVIDERS = ["claude", "codex", "antigravity", "docker", "ollama"];
+export const PROVIDERS = ["claude", "codex", "antigravity", "docker", "ollama", "local"];
+// Role rotation never makes the local worker the writer: it writes only when selected explicitly.
 export const WRITER_PROVIDERS = ["claude", "codex", "antigravity"];
 
 export function isTransportLivenessSummary(value) {
@@ -91,6 +93,13 @@ export function providerCapabilities({ home = homedir() } = {}) {
         ? { available: true, binary, negotiated: { version: (result.stdout || result.stderr).trim() } }
         : { available: false, binary, reason: (result.stderr || result.stdout || result.error?.message || "docker model status failed").trim() };
     })(),
+    // The llm-serving local worker (platform/agent-bridge/local-worker/run). Its GPU availability
+    // is checked per collaboration by the adapter's get_local_worker_status preflight.
+    local: (() => {
+      const binary = localWorkerRunPath();
+      try { return statSync(binary).isFile() && (statSync(binary).mode & 0o111) ? { available: true, binary } : { available: false, binary, reason: "the local worker entry point is not executable" }; }
+      catch { return { available: false, binary, reason: "the local worker entry point was not found" }; }
+    })(),
   };
   return {
     claude: { ...providers.claude, read: true, write: true, shell: "profiled", browser: "isolated", githubReview: reviewerConfigured("claude") || patReviewFallback, githubBuilder: writerConfigured("claude") },
@@ -98,6 +107,7 @@ export function providerCapabilities({ home = homedir() } = {}) {
     antigravity: { ...providers.antigravity, read: true, write: true, shell: "sandboxed", browser: false, githubReview: (reviewerConfigured("antigravity") || patReviewFallback) ? "broker-envelope" : false, githubBuilder: writerConfigured("antigravity") ? "broker-envelope" : false },
     ollama: { ...providers.ollama, read: true, write: false, shell: false, browser: false, githubReview: (reviewerConfigured("ollama") || patReviewFallback) ? "broker-envelope" : false, githubBuilder: false },
     docker: { ...providers.docker, read: true, write: false, shell: false, browser: false, githubReview: (reviewerConfigured("docker") || patReviewFallback) ? "broker-envelope" : false, githubBuilder: false },
+    local: { ...providers.local, read: true, write: "explicit-writer-only", shell: "sandboxed", browser: false, githubReview: false, githubBuilder: false },
   };
 }
 

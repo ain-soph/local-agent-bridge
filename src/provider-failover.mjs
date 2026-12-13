@@ -19,6 +19,7 @@ const DISPLAY_NAMES = {
   antigravity: "Antigravity",
   docker: "Docker Model Runner",
   ollama: "Ollama",
+  local: "Local worker",
 };
 
 function matches(reason, pattern) {
@@ -28,6 +29,13 @@ function matches(reason, pattern) {
 export function classifyProviderFailure(errorOrReason) {
   const reason = errorOrReason?.message || String(errorOrReason || "Unknown provider failure.");
   if (errorOrReason?.indeterminate) return PROVIDER_FAILURE_CLASSES.INDETERMINATE;
+  // An adapter that knows the class states it explicitly ("[failure-class: transient_capacity]",
+  // see local-worker.mjs). The tag travels in the reason text, which is all the broker keeps for
+  // an unavailable provider, so free text after it (a gpu-lock message) cannot change the class.
+  const tagged = String(reason).match(/\[failure-class: ([a-z_]+)\]/);
+  if (tagged && Object.values(PROVIDER_FAILURE_CLASSES).includes(tagged[1]) && tagged[1] !== PROVIDER_FAILURE_CLASSES.INDETERMINATE) {
+    return tagged[1];
+  }
   // A provider-enforced turn or idle limit is a definite stop. Classify it before the
   // status-code patterns so a limit such as "429 s" cannot read as quota or capacity.
   if (matches(reason, /delegation timed out after the [\d.]+ s turn limit|delegation made no progress for [\d.]+ s/i)) {
@@ -126,4 +134,35 @@ export function resolveProviderFailoverRoster({ agents, mode, issueClaim, provid
     standbyAgents: expanded.filter((agent) => !requested.includes(agent)),
     policy,
   };
+}
+
+/**
+ * Who talks and who waits in one worker run. Work mode only keeps write-capable standby providers.
+ * - claimed issue work with failover: the requested providers plus the writer talk; appended ones wait;
+ * - L1 executor lane (llm-serving, 2026-12-13): a work collaboration started with the local worker as writer
+ *   (localExecutorLane) runs the writer alone; the other write-capable providers on the roster (normally Claude with
+ *   models.claude = Sonnet) wait on standby and take over the same checkout only after a definite local-worker failure
+ *   (GPU busy or yielded, a GPU job that does not fit beside the resident model, unavailable at preflight, timeout);
+ * - otherwise everyone available talks.
+ */
+export function conversationRoster({
+  mode,
+  issueClaim = null,
+  providerFailover = null,
+  localExecutorLane = false,
+  availableAgents = [],
+  requestedAvailableAgents = availableAgents,
+  writer = null,
+  failoverWriters = DEFAULT_WRITER_AGENTS,
+}) {
+  const failoverEnabled = providerFailover?.enabled !== false;
+  const conversationAgents = mode === "work" && localExecutorLane === true && failoverEnabled && writer
+    ? [writer]
+    : mode === "work" && issueClaim && failoverEnabled
+      ? [...new Set([...requestedAvailableAgents, ...(writer ? [writer] : [])])]
+      : [...availableAgents];
+  const standbyAgents = mode === "work"
+    ? availableAgents.filter((agent) => !conversationAgents.includes(agent) && failoverWriters.includes(agent))
+    : [];
+  return { conversationAgents, standbyAgents };
 }

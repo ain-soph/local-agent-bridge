@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { collaborationDirectory } from "./collaboration-store.mjs";
 
-export const PROVIDER_NAMES = ["claude", "codex", "antigravity", "docker", "ollama"];
+export const PROVIDER_NAMES = ["claude", "codex", "antigravity", "docker", "ollama", "local"];
 
 // Issue #55: a collaboration that already holds every capacity slot for a
 // provider/role would wait forever on its own live slot. Fail fast instead of
@@ -78,6 +78,8 @@ export function verificationCommandReentersProviderPool(command, provider) {
 
   // (a) Direct same-provider CLI invocation: `claude ...`, `/usr/local/bin/claude ...`.
   if (provider && headName === provider) return true;
+  // The local worker's entry point is .../local-worker/run.
+  if (provider === "local" && /(^|[\\/])local-worker[\\/]run$/.test(String(head).replace(/^['"]|['"]$/g, ""))) return true;
 
   // (b) A known broker pool-entry executable, run directly or via node.
   if (POOL_ENTRY_EXECUTABLES.has(headName)) return true;
@@ -135,6 +137,9 @@ export const DEFAULT_PROVIDER_CONCURRENCY = Object.freeze({
   ollama: Object.freeze({ work: 1, review: 10 }),
   // Docker Model Runner shares the same hard review-only boundary.
   docker: Object.freeze({ work: 1, review: 10 }),
+  // The local worker drives one llama-swap model with a single slot (Qwen4: parallel 1); a
+  // second run would only queue behind the first in the engine.
+  local: Object.freeze({ work: 1, review: 1 }),
 });
 
 function capacity(value, label) {

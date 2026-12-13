@@ -78,6 +78,7 @@
     "test:provider-concurrency": "node scripts/provider-concurrency-test.mjs",
     "test:provider-failover": "node scripts/provider-failover-test.mjs",
     "test:ollama": "node scripts/ollama-review-test.mjs && node scripts/ollama-doctor-test.mjs",
+    "test:local-worker": "node scripts/local-worker-test.mjs",
     "test:docker": "node scripts/docker-review-test.mjs",
     "test:coordinator-wake": "node scripts/coordinator-wake-test.mjs",
     "test:coordinator-hook": "node scripts/coordinator-hook-test.mjs",

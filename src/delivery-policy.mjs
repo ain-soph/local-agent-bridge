@@ -724,7 +724,8 @@ export async function resolveDeliveryPolicy({
   // permitted. What a repository may author is the deny direction — `deniedProviders` and
   // `deniedModels` only ever remove candidates from the machine roster, so widening those lists
   // narrows effective authority and can never restore something the machine denied.
-  const machineProviders = PROVIDER_NAMES.filter((provider) => provider !== "ollama" && provider !== "docker");
+  // The llm-serving local worker ("local") writes only in its own checkout and never delivers through GitHub.
+  const machineProviders = PROVIDER_NAMES.filter((provider) => provider !== "ollama" && provider !== "docker" && provider !== "local");
   const providerLayers = definedLayers([
     { level: "repository_policy", value: repoPolicy.deniedProviders },
     { level: "per_run_narrowing", value: perRun.deniedProviders },

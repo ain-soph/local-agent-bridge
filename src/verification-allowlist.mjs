@@ -19,7 +19,7 @@ export class ProviderCommandNotAllowlistedError extends Error {
 // path as the machine default: command-running review requests automatically use
 // `--dangerously-skip-permissions`. That exception is deliberately provider-specific.
 export const PROVIDERS_ENFORCING_EXACT_COMMAND_GRANTS = Object.freeze(["claude"]);
-export const STATIC_ONLY_COMMAND_REVIEW_PROVIDERS = Object.freeze(["codex", "docker", "ollama"]);
+export const STATIC_ONLY_COMMAND_REVIEW_PROVIDERS = Object.freeze(["codex", "docker", "ollama", "local"]);
 export const UNRESTRICTED_COMMAND_REVIEW_PROVIDERS = Object.freeze(["antigravity"]);
 
 export function providerEnforcesExactCommandGrants(provider) {

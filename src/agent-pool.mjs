@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { antigravityToolRequest, claudeToolRequest, codexToolRequest, dockerToolRequest, ollamaToolRequest } from "./tool-requests.mjs";
+import { antigravityToolRequest, claudeToolRequest, codexToolRequest, dockerToolRequest, localWorkerToolRequest, ollamaToolRequest } from "./tool-requests.mjs";
 import { parseReviewEnvelope, reviewEnvelopeInstructions } from "./review-envelope.mjs";
 import { loadConfiguredFallbackModels } from "./model-fallbacks.mjs";
 import { builderEnvelopeInstructions } from "./builder-envelope.mjs";
@@ -38,6 +38,8 @@ function sessionFrom(agent, result) {
   const structured = result.structuredContent || {};
   if (agent === "claude") return structured.sessionId || null;
   if (agent === "codex") return structured.threadId || null;
+  // The local worker keeps no session: every turn is a fresh run and gets the full prompt.
+  if (agent === "local") return null;
   return structured.conversationId || null;
 }
 
@@ -435,6 +437,7 @@ export function createAgentPool({
       antigravity: "scripts/antigravity-bridge-mcp.sh",
       ollama: "scripts/ollama-bridge-mcp.sh",
       docker: "scripts/docker-bridge-mcp.sh",
+      local: "scripts/local-worker-bridge-mcp.sh",
     };
     const timingKey = `provider_startup:${agent}`;
     await emitTiming({ action: "start", name: "provider_startup", key: timingKey, at: new Date().toISOString(), metadata: { agent } });
@@ -487,6 +490,13 @@ export function createAgentPool({
           const health = await client.callTool({
             name: "get_docker_status",
             arguments: models.docker ? { model: models.docker } : {},
+          }, undefined, { timeout: LOCAL_REVIEW_PREFLIGHT_BUDGET_MS });
+          if (health.isError) throw new Error(textFrom(health));
+        }
+        if (agent === "local") {
+          const health = await client.callTool({
+            name: "get_local_worker_status",
+            arguments: models.local ? { model: models.local } : {},
           }, undefined, { timeout: LOCAL_REVIEW_PREFLIGHT_BUDGET_MS });
           if (health.isError) throw new Error(textFrom(health));
         }
@@ -646,6 +656,18 @@ export function createAgentPool({
           fallbackModels: modelFallbacks.docker,
           timeoutSeconds: turnTimeoutSeconds,
         });
+      } else if (agent === "local") {
+        if (effectiveGithubReview || activeGithubBuilder) {
+          throw new Error("The local worker cannot publish GitHub reviews or deliver through a GitHub builder; use it only for local-only work. [failure-class: invalid_request]");
+        }
+        request = localWorkerToolRequest({
+          prompt: effectivePrompt,
+          cwd: workspace,
+          mode,
+          model: models.local,
+          timeoutSeconds: turnTimeoutSeconds,
+          verificationCommands: permissionDecision.verificationCommands,
+        });
       } else {
         throw new Error(`Unsupported provider: ${agent}`);
       }
@@ -746,7 +768,10 @@ export function createAgentPool({
           verificationResults: structured.verificationResults || [],
           permissionProfile: effectivePermissionProfile,
           permissionReason: permissionDecision.permissionReason,
-          modelRouting: ["claude", "codex", "antigravity", "ollama", "docker"].includes(agent) ? {
+          // The local worker's own evidence: its JSON summary (exit, model, GPU share, timings,
+          // tools, git), the turn plan derived from turnTimeoutSeconds, and the bridge's git check.
+          ...(agent === "local" ? { localWorker: structured.localWorker || null } : {}),
+          modelRouting: ["claude", "codex", "antigravity", "ollama", "docker", "local"].includes(agent) ? {
             requestedModel: routing.requestedModel ?? null,
             model: routing.model ?? null,
             fallbackUsed: routing.fallbackUsed ?? null,

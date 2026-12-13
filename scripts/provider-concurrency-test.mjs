@@ -46,6 +46,7 @@ try {
     antigravity: { work: 5, review: 10 },
     ollama: { work: 1, review: 10 },
     docker: { work: 1, review: 10 },
+    local: { work: 1, review: 1 },
   });
   assert.deepEqual(normalizeProviderConcurrency({}), DEFAULT_PROVIDER_CONCURRENCY);
   assert.deepEqual(normalizeProviderConcurrency({ claude: { review: 3 } }).claude, {

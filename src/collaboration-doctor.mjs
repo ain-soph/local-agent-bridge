@@ -3,11 +3,12 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { probeProviderCapabilities } from "./provider-cli-capabilities.mjs";
+import { localWorkerRunPath } from "./local-worker.mjs";
 import { resolveGitHubMergeEnforcement } from "./github-merge-enforcement.mjs";
 import { providerVerificationPlanForRequest } from "./verification-allowlist.mjs";
 
 export const POLICY_REPORT_VERSION = 1;
-export const POLICY_PROVIDERS = ["claude", "codex", "antigravity", "docker", "ollama"];
+export const POLICY_PROVIDERS = ["claude", "codex", "antigravity", "docker", "ollama", "local"];
 const BUILDER_OPERATIONS = [
   "ensure_pull_request",
   "read_review_threads",
@@ -264,8 +265,8 @@ function providerPermissions(provider, { mode, role, workProfile, permissionProf
   return {
     read: true,
     write: !["ollama", "docker"].includes(provider) && !reviewer,
-    shell: ["ollama", "docker"].includes(provider) ? false : shell,
-    browser: ["antigravity", "ollama", "docker"].includes(provider) ? false : "isolated",
+    shell: ["ollama", "docker"].includes(provider) ? false : provider === "local" && !reviewer ? "local-worker-sandbox" : shell,
+    browser: ["antigravity", "ollama", "docker", "local"].includes(provider) ? false : "isolated",
   };
 }
 
@@ -331,8 +332,9 @@ export function collectPolicySnapshot({
   const builderVerification = githubVerification?.roles?.builder || null;
   const providerEntries = {};
   for (const provider of providers) {
-    const command = provider === "antigravity" ? "agy" : provider;
-    const explicit = provider === "claude" ? process.env.CLAUDE_BIN
+    const command = provider === "antigravity" ? "agy" : provider === "local" ? "local-worker/run" : provider;
+    const explicit = provider === "local" ? localWorkerRunPath()
+      : provider === "claude" ? process.env.CLAUDE_BIN
       : provider === "codex" ? process.env.CODEX_BRIDGE_CODEX_BIN
         : provider === "antigravity" ? process.env.AGY_BIN
           : provider === "ollama" ? process.env.OLLAMA_BIN
@@ -344,7 +346,10 @@ export function collectPolicySnapshot({
     if (!binary) availability = observation("missing", `${command} was not found.`, source("/usr/bin/env", `which ${command}`));
     else {
       try {
-        if (["ollama", "docker"].includes(provider)) {
+        if (provider === "local") {
+          if (!(statSync(binary).mode & 0o111)) throw new Error("The local worker entry point is not executable.");
+          cli = { provider, version: "llm-serving local-worker", reviewOnly: false, explicitWriterOnly: true };
+        } else if (["ollama", "docker"].includes(provider)) {
           const args = provider === "ollama" ? ["--version"] : ["model", "status"];
           const result = spawnSync(binary, args, { encoding: "utf8", timeout: 10_000 });
           if (result.status !== 0) throw new Error((result.stderr || result.stdout || `${provider} probe failed.`).trim());

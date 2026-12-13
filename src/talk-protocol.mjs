@@ -9,9 +9,13 @@ import {
 } from "./provider-failover.mjs";
 
 const STATUSES = new Set(["CONTINUE", "AGREED", "NEEDS_USER"]);
-export const KNOWN_AGENTS = ["claude", "codex", "antigravity", "docker", "ollama"];
-export const WRITER_AGENTS = ["claude", "codex", "antigravity"];
-export const DEFAULT_AGENTS = [...WRITER_AGENTS];
+export const KNOWN_AGENTS = ["claude", "codex", "antigravity", "docker", "ollama", "local"];
+// Providers that may be selected as the work-mode writer. The local worker ("local") writes only
+// when it is selected explicitly: it is never a default participant, never picked as a
+// replacement writer after another provider fails, and never a standby writer.
+export const WRITER_AGENTS = ["claude", "codex", "antigravity", "local"];
+export const FAILOVER_WRITER_AGENTS = ["claude", "codex", "antigravity"];
+export const DEFAULT_AGENTS = [...FAILOVER_WRITER_AGENTS];
 const MAX_CAPSULE_PROTOCOL_RETRIES = 2;
 
 const DISPLAY_NAMES = {
@@ -20,6 +24,7 @@ const DISPLAY_NAMES = {
   antigravity: "Antigravity",
   docker: "Docker Model Runner",
   ollama: "Ollama",
+  local: "Local worker",
 };
 
 export function agentName(agent) {
@@ -320,9 +325,9 @@ export async function runConversation({
       agreementStreak = 0;
       const previousWriter = effectiveWriter;
       if (effectiveWriter === agent) {
-        effectiveWriter = activeAgents.find((candidate) => WRITER_AGENTS.includes(candidate)) || null;
+        effectiveWriter = activeAgents.find((candidate) => FAILOVER_WRITER_AGENTS.includes(candidate)) || null;
         if (!effectiveWriter) {
-          const standbyWriterIndex = remainingStandbyAgents.findIndex((candidate) => WRITER_AGENTS.includes(candidate));
+          const standbyWriterIndex = remainingStandbyAgents.findIndex((candidate) => FAILOVER_WRITER_AGENTS.includes(candidate));
           if (standbyWriterIndex >= 0) {
             effectiveWriter = remainingStandbyAgents.splice(standbyWriterIndex, 1)[0];
             activeAgents.splice(agentIndex, 0, effectiveWriter);

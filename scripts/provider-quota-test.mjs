@@ -10,6 +10,7 @@ import {
   collectClaudeQuota,
   collectCodexQuota,
   createProviderQuotaMonitor,
+  parseClaudeModelUsage,
   parseClaudeUsage,
   parseCodexRateLimits,
   emptyProviderQuotaSnapshot,
@@ -67,6 +68,14 @@ assert.equal(sessionWithExtras.fiveHour.resetsText, "9pm (UTC)");
 assert.equal(sessionWithExtras.week.remainingPercent, 0);
 assert.equal(sessionWithExtras.week.resetsText, null);
 assert.deepEqual(parseClaudeUsage("Current week (Fable): 0% used · resets Dec 19 at 2pm (UTC)"), { fiveHour: null, week: null });
+// Per-model weekly windows come back separately (llm-collab gates Fable turns on them, 2026-12-13).
+const claudeModels = parseClaudeModelUsage(currentClaudeUsage);
+assert.deepEqual(Object.keys(claudeModels), ["fable"]);
+assert.equal(claudeModels.fable.remainingPercent, 100);
+assert.equal(claudeModels.fable.windowMinutes, 10_080);
+assert.equal(claudeModels.fable.resetsText, "Dec 19 at 2pm (America/Los_Angeles)");
+assert.equal(parseClaudeModelUsage("Current week (Fable): 98% used · day 6 of 7 · resets Dec 19 at 2pm (UTC)").fable.remainingPercent, 2);
+assert.deepEqual(parseClaudeModelUsage("Current week (all models): 11% used · resets later"), {});
 
 const executableRoot = await mkdtemp(join(tmpdir(), "bridge-provider-quota-"));
 try {
@@ -87,6 +96,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", num_turns: 0, r
   assert.equal(spawnedCurrent.status, "available");
   assert.equal(spawnedCurrent.windows.fiveHour, null);
   assert.equal(spawnedCurrent.windows.week.remainingPercent, 89);
+  assert.equal(spawnedCurrent.modelWindows.fable.remainingPercent, 100);
+  assert.equal(spawnedClaude.modelWindows, undefined);
   await writeFile(claudeStub, `#!/usr/bin/env node
 console.log(JSON.stringify({ type: "result", num_turns: 1, result: "This was not a built-in usage response." }));
 `);

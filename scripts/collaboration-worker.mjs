@@ -16,7 +16,8 @@ import {
   readCollaboration,
   updateCollaboration,
 } from "../src/collaboration-store.mjs";
-import { runConversation, WRITER_AGENTS } from "../src/talk-protocol.mjs";
+import { FAILOVER_WRITER_AGENTS, runConversation } from "../src/talk-protocol.mjs";
+import { conversationRoster } from "../src/provider-failover.mjs";
 import { isTransportLivenessSummary, refreshCi, usageDecision } from "../src/operations.mjs";
 import { clearTerminalRuntime } from "../src/collaboration-cleanup.mjs";
 import { createDecisionReceipt } from "../src/decision-policy.mjs";
@@ -486,14 +487,18 @@ try {
   const writer = state.mode === "work" && availableAgents.length
     ? (availableAgents.includes(state.writer)
       ? state.writer
-      : availableAgents.find((agent) => WRITER_AGENTS.includes(agent)) || null)
+      : availableAgents.find((agent) => FAILOVER_WRITER_AGENTS.includes(agent)) || null)
     : null;
-  const conversationAgents = state.mode === "work" && state.issueClaim && state.providerFailover?.enabled !== false
-    ? [...new Set([...requestedAvailableAgents, ...(writer ? [writer] : [])])]
-    : availableAgents;
-  const standbyAgents = state.mode === "work"
-    ? availableAgents.filter((agent) => !conversationAgents.includes(agent) && WRITER_AGENTS.includes(agent))
-    : [];
+  const { conversationAgents, standbyAgents } = conversationRoster({
+    mode: state.mode,
+    issueClaim: state.issueClaim,
+    providerFailover: state.providerFailover,
+    localExecutorLane: state.localExecutorLane,
+    availableAgents,
+    requestedAvailableAgents,
+    writer,
+    failoverWriters: FAILOVER_WRITER_AGENTS,
+  });
   const preflightFailover = state.mode === "work" && previousWriter && writer && previousWriter !== writer
     ? {
       from: previousWriter,

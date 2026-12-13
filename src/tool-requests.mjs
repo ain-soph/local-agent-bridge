@@ -240,3 +240,20 @@ export function dockerToolRequest({
   }
   return { name: "ask_docker", arguments: arguments_ };
 }
+
+// The local worker (provider "local") has no sessions: every turn is a fresh run, so there is
+// no continue tool. Review mode runs read-only (kernel sandbox); work mode writes in cwd.
+export function localWorkerToolRequest({
+  prompt,
+  cwd = ".",
+  mode = "review",
+  model = null,
+  timeoutSeconds = 600,
+  verificationCommands = [],
+}) {
+  const arguments_ = { prompt, cwd, mode, timeoutSeconds };
+  if (model) arguments_.model = model;
+  const commands = normalizeVerificationAllowlist(verificationCommands);
+  if (mode === "work" && commands.length) arguments_.verificationCommands = commands;
+  return { name: "ask_local_worker", arguments: arguments_ };
+}

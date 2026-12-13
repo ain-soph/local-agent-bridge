@@ -23,7 +23,7 @@ import {
 } from "./collaboration-store.mjs";
 import { reapProcessTree, requestCooperativeStop } from "./process-reaper.mjs";
 import { requestSteer } from "./collaboration-steer.mjs";
-import { DEFAULT_AGENTS, KNOWN_AGENTS, validateAgents, WRITER_AGENTS } from "./talk-protocol.mjs";
+import { DEFAULT_AGENTS, FAILOVER_WRITER_AGENTS, KNOWN_AGENTS, validateAgents, WRITER_AGENTS } from "./talk-protocol.mjs";
 import { CLAUDE_REASONING_EFFORTS, CODEX_REASONING_EFFORTS } from "./tool-requests.mjs";
 import { createWorktree, isSafeWorkerPid, preflight, selectRoles } from "./operations.mjs";
 import { adoptExistingWriterCheckout, cleanupWriterCheckout, isLinkedGitCheckout, prepareWriterCheckout, recoverWriterCheckout } from "./writer-checkout.mjs";
@@ -567,8 +567,9 @@ const modelsSchema = z.object({
   antigravity: z.string().min(1).optional(),
   ollama: z.string().min(1).optional(),
   docker: z.string().min(1).optional(),
+  local: z.string().trim().regex(/^[A-Za-z0-9_.:-]+$/).optional(),
 }).optional().describe(
-  "Optional exact model overrides. Omit a provider to use that provider's configured model.",
+  "Optional exact model overrides. Omit a provider to use that provider's configured model. local: the llama-swap model id the local worker runs (default qwen4-35b-a3b, the resident model; any other id is loaded for the run and reserves its own gpu-lock share).",
 );
 const modelFallbacksSchema = z.object({
   claude: z.array(z.string().trim().min(1)).max(5).optional(),
@@ -598,8 +599,9 @@ const providerConcurrencySchema = z.object({
   antigravity: providerConcurrencyRoleSchema.optional(),
   ollama: providerConcurrencyRoleSchema.optional(),
   docker: providerConcurrencyRoleSchema.optional(),
+  local: providerConcurrencyRoleSchema.optional(),
 }).strict().optional().describe(
-  "Optional lower per-provider live-call limits. The machine-local provider-concurrency policy is a hard ceiling; defaults are work 5 and review 10.",
+  "Optional lower per-provider live-call limits. The machine-local provider-concurrency policy is a hard ceiling; defaults are work 5 and review 10 (local worker: 1 and 1).",
 );
 const verificationCommandsSchema = z.array(
   z.string().trim().min(1).max(500).refine((command) => !/[\r\n]/.test(command), "Commands must be single-line."),
@@ -646,7 +648,7 @@ const githubBuilderSchema = z.object({
   headSha: z.string().regex(/^[0-9a-f]{40}$/i),
   verifiedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe("Exact head backed by reusable broker verification receipts for every requested command."),
   expectedLogin: z.string().regex(GITHUB_LOGIN_PATTERN),
-  writerProvider: z.enum(WRITER_AGENTS).optional().describe("Resolved writer identity; normally assigned by the broker."),
+  writerProvider: z.enum(FAILOVER_WRITER_AGENTS).optional().describe("Resolved writer identity; normally assigned by the broker."),
   expectedLogins: z.object({
     claude: z.string().regex(GITHUB_LOGIN_PATTERN).optional(),
     codex: z.string().regex(GITHUB_LOGIN_PATTERN).optional(),
@@ -701,7 +703,7 @@ const providerRecoverySchema = z.object({
 );
 const providerFailoverSchema = z.object({
   enabled: z.boolean().default(true),
-  agents: z.array(z.enum(WRITER_AGENTS)).min(1).max(WRITER_AGENTS.length).optional(),
+  agents: z.array(z.enum(FAILOVER_WRITER_AGENTS)).min(1).max(FAILOVER_WRITER_AGENTS.length).optional(),
 }).strict().optional().describe(
   "Preflight eligible writer providers for claimed work but keep appended providers on standby until a confirmed provider-local failure transfers the same checkout. Set enabled false only for an intentionally strict single-provider lane.",
 );
@@ -829,7 +831,7 @@ server.registerTool(
       workspace: z.string().optional().describe("Project-relative directory; defaults to the bridge project."),
       mode: z.enum(["review", "work"]).default("review"),
       writer: z.enum(WRITER_AGENTS).optional().describe(
-        "The only agent allowed to edit in work mode. Defaults to startAgent and must be selected in agents.",
+        "The only agent allowed to edit in work mode. Defaults to startAgent and must be selected in agents. The local worker (local) writes only when selected explicitly and is never a replacement writer after another provider fails. With local as writer the collaboration is an L1 executor lane: local runs alone and the other write-capable agents on the roster (e.g. claude with models.claude claude-sonnet-5-5) stay on standby until a definite local failure transfers the same checkout to them (unless providerFailover.enabled is false).",
       ),
       browser: z.boolean().default(false).describe("Enable isolated browser access where supported."),
       maxTurns: z.number().int().min(1).max(20).default(6),
@@ -1348,6 +1350,8 @@ server.registerTool(
         requestedMode: input.mode,
         chairOwnsWork: native.chairOwnsWork,
         writer,
+        // the local worker as writer: run it alone, other writers on standby (collaboration-worker "L1 executor lane")
+        localExecutorLane: writer === "local",
         browser: input.browser,
         models: input.models || {},
         modelFallbacks: input.modelFallbacks || {},
@@ -2018,7 +2022,7 @@ server.registerTool(
       item,
       collaboration: compactStatusView(collaboration),
       ...classification,
-      candidateProviders: KNOWN_AGENTS.filter((agent) => agent !== item.writer && !unavailable.includes(agent)),
+      candidateProviders: KNOWN_AGENTS.filter((agent) => agent !== "local" && agent !== item.writer && !unavailable.includes(agent)),
     });
   },
 );

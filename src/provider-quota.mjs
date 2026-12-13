@@ -184,7 +184,9 @@ export function parseCodexRateLimits(result, now = Date.now()) {
 // (2026-12) extra fields sit between them, e.g. "11% used · day 1 of 7 · resets Dec 19 at 2pm
 // (America/Los_Angeles)", and the session line is absent while no 5-hour window is open. Fields are
 // matched one by one so further additions do not hide the window. Per-model weekly lines such as
-// "Current week (Fable)" do not gate Bridge's turns and are ignored.
+// "Current week (Fable)" do not gate every turn: they are returned separately as modelWindows
+// (keyed by the lower-cased model name, e.g. fable) so a caller gates only that model's turns on
+// them (llm-collab: a Fable turn needs both the general windows and the Fable window).
 export function parseClaudeUsage(resultText) {
   const lines = String(resultText || "").split(/\r?\n/).map((line) => line.trim());
   const parseLine = (label, windowMinutes) => {
@@ -200,6 +202,20 @@ export function parseClaudeUsage(resultText) {
     fiveHour: parseLine(/^Current session\s*:/i, 300),
     week: parseLine(/^Current week \(all models\)\s*:/i, 10_080),
   };
+}
+
+export function parseClaudeModelUsage(resultText) {
+  const windows = {};
+  for (const line of String(resultText || "").split(/\r?\n/).map((value) => value.trim())) {
+    const match = line.match(/^Current week \(([^)]+)\)\s*:/i);
+    if (!match || /^all models$/i.test(match[1].trim())) continue;
+    const fields = line.slice(line.indexOf(":") + 1).split("·").map((field) => field.trim());
+    const used = fields.map((field) => field.match(/^(\d+(?:\.\d+)?)\s*%\s*used$/i)).find(Boolean);
+    if (!used) continue;
+    const resets = fields.map((field) => field.match(/^resets\s+(.+)$/i)).find(Boolean);
+    windows[match[1].trim().toLowerCase()] = quotaWindow({ usedPercent: used[1], windowMinutes: 10_080, resetsText: resets?.[1].trim() || null });
+  }
+  return windows;
 }
 
 export async function collectClaudeQuota({
@@ -222,6 +238,7 @@ export async function collectClaudeQuota({
     throw error;
   }
   const windows = parseClaudeUsage(result?.result);
+  const modelWindows = parseClaudeModelUsage(result?.result);
   const observedAt = new Date(now).toISOString();
   return {
     provider: "claude",
@@ -230,6 +247,7 @@ export async function collectClaudeQuota({
     observedAt,
     lastAttemptAt: observedAt,
     windows,
+    ...(Object.keys(modelWindows).length ? { modelWindows } : {}),
   };
 }
 
