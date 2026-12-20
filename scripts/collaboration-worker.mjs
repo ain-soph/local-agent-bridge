@@ -561,6 +561,11 @@ try {
       prefix: "No write-capable provider is currently available",
     }));
   }
+  // llm-serving (2026-12-20): a blocked handoff parks the task. Stop the run after a turn of this run ends
+  // with HANDOFF outcome "blocked" instead of replying to it with another turn (bridge-c0f66ec4 spent four
+  // turns, ~2.09M tokens, re-checking a build slot). The task resumes through continue_collaboration on a
+  // real wake signal. Handoffs from earlier runs are ignored, so a continuation is not stopped at once.
+  const handoffsAtRunStart = (await readCollaboration(workspaceRoot, id)).handoffs?.length || 0;
   const outcome = await runConversation({
     task: state.task,
     maxTurns: state.run.maxTurns,
@@ -1073,6 +1078,7 @@ try {
       if (current.budgetExceeded) return "budget";
       if (current.budget?.maxMinutes && current.runStartedAt
         && Date.now() - Date.parse(current.runStartedAt) >= current.budget.maxMinutes * 60_000) return "budget";
+      if ((current.handoffs || []).slice(handoffsAtRunStart).at(-1)?.outcome === "blocked") return "turn_limit";
       return false;
     },
     onTurn: async (turn) => {

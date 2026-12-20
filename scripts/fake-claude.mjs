@@ -57,7 +57,9 @@ if (delayMs > 0) {
   await new Promise((resolvePromise) => setTimeout(resolvePromise, delayMs));
 }
 
-const result = process.env.FAKE_CLAUDE_HANDOFF === "1"
+const result = process.env.FAKE_CLAUDE_HANDOFF === "blocked"
+  ? 'Waiting on a resource.\nHANDOFF: {"outcome":"blocked","summary":"Build slot busy.","artifacts":[],"verification":[],"remaining":["resume when the slot is free"],"nextAction":"continue"}'
+  : process.env.FAKE_CLAUDE_HANDOFF === "1"
   ? 'Completed the delegated task.\nHANDOFF: {"outcome":"completed","summary":"Implemented and verified the delegated task.","artifacts":["src/example.mjs"],"verification":["npm test: passed"],"remaining":[],"nextAction":"chair_verify"}\nSTATUS: AGREED'
   : JSON.stringify({ args, mcpConfig, ...(process.env.CLAUDE_CODE_EFFORT_LEVEL ? { effortEnv: process.env.CLAUDE_CODE_EFFORT_LEVEL } : {}) });
 

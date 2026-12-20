@@ -1044,6 +1044,18 @@ try {
     .split("\n").filter(Boolean).map((line) => JSON.parse(line));
   assert.ok(receiptEvents.some((event) => event.type === "verification_receipt_recorded"));
 
+  // A blocked handoff parks the task: the run stops after that turn instead of replying with more turns.
+  const blockedClient = await connect("collaboration-test-blocked", { FAKE_CLAUDE_HANDOFF: "blocked" });
+  const blockedStarted = await blockedClient.callTool({
+    name: "start_collaboration",
+    arguments: { task: "Wait for a busy resource", agents: ["claude"], maxTurns: 4 },
+  });
+  const blockedRun = await waitForStop(blockedClient, blockedStarted.structuredContent.id);
+  assert.equal(blockedRun.status, "turn_limit");
+  assert.equal(blockedRun.turns.length, 1);
+  assert.equal(blockedRun.completion.lastHandoff.outcome, "blocked");
+  await blockedClient.close();
+
   completionClient = await connect("collaboration-test-completion", { FAKE_CLAUDE_HANDOFF: "1" });
   const completionStarted = await completionClient.callTool({
     name: "start_collaboration",
